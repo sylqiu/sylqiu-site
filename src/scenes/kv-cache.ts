@@ -19,6 +19,7 @@
  * real sub/superscripts.
  */
 import type { SceneFactory } from "../lib/registry.ts";
+import { attachSvgControls, MOTION, type SvgControls, type SvgButtonOpts } from "../lib/illustration-kit.ts";
 import { pseudocode } from "../content/kv_cache_pseudocode/index.ts";
 import { styleCodeBlocks } from "../lib/code-highlight.ts";
 import framesData from "../content/kv-cache-frames.json";
@@ -122,12 +123,13 @@ const dot = (a: Vec, b: Vec): number => {
 
 const SHARP = 3.2;
 
-/** a_{t,p}: how much position t reads position p. Causal, so p < t only. */
+/** a_{t,p}: how much position t reads position p. Causal, so p <= t. */
 function attention(l: number, h: number, t: number): Vec {
-  if (t <= 0) return [];
+  if (t < 0) return [];
+  if (t === 0) return [1];
   const query = queryVec(l, h, t);
   const logits: Vec = [];
-  for (let p = 0; p < t; p++) logits.push(SHARP * dot(query, keyVec(l, h, p)));
+  for (let p = 0; p <= t; p++) logits.push(SHARP * dot(query, keyVec(l, h, p)));
   return softmax(logits);
 }
 
@@ -225,7 +227,7 @@ function mathWidth(tokens: MathToken[], size: number): number {
  * x/y is the text baseline; sub/superscripts are real tspans.
  */
 function tex(
-  art: SVGSVGElement,
+  art: SVGElement,
   x: number,
   y: number,
   math: string,
@@ -273,8 +275,8 @@ function marker(id: string, color: string): SVGMarkerElement {
   return m;
 }
 
-function arrow(art: SVGSVGElement, x1: number, y1: number, x2: number, y2: number, color: string, id: string, width = 1.2): void {
-  art.appendChild(s("line", { x1, y1, x2, y2, stroke: color, "stroke-width": width, "marker-end": "url(#" + id + ")" }));
+function arrow(art: SVGElement, x1: number, y1: number, x2: number, y2: number, color: string, markerUrl: string, width = 1.2): void {
+  art.appendChild(s("line", { x1, y1, x2, y2, stroke: color, "stroke-width": width, "marker-end": markerUrl }));
 }
 
 const VB_W = 720;
@@ -309,7 +311,6 @@ const SECS: Sec[] = [
     blurb:
       "Let [t] denote the sequence [0, ..., T] of indices and t be an element. The input vectors h_[t] go through (1) the normalization layer and the MLP layer that projects to QKV features, (2) causal self-attention across [t], (3) normalization, MLP bottleneck and residual connection",
     h: 710,
-    top: 44,
   },
   {
     id: "next-token-prediction",
@@ -380,7 +381,7 @@ const SECS: Sec[] = [
     title: "Prefill / Decode Disaggregation",
     blurb:
       "Without chunked prefill, a long prompt on a shared worker stalls decode behind it. Chunked prefill interleaves prompt chunks with decode; disaggregation goes further, giving prefill and decode separate pools and handing the prompt's KV blocks from the prefill worker to the decode worker over the interconnect.",
-    h: 600,
+    h: 620,
     top: 44,
   },
   {
@@ -389,7 +390,6 @@ const SECS: Sec[] = [
     blurb:
       "Every diagram above is a data-structure cartoon. Here is the code behind it: a block table with copy-on-write, a radix prefix matcher, an iteration-level scheduler, and a prefill/decode handoff. The snippets are runnable toy implementations; §12 replays frames generated from them. The links point to production implementations.",
     h: 250,
-    top: 44,
     prose: [
       '<p>Toy implementation with lightweight Python types, not drop-in API calls. The snippets are kept as standalone Python files and rendered here verbatim.</p>',
       pyBlock(
@@ -426,7 +426,6 @@ const SECS: Sec[] = [
     blurb:
       "Run the model from §11 on a tiny workload. A and B share a prompt prefix; A's first decode copies the shared block, C arrives later, and the physical block pool shows the result. Step through the schedule or press Run.",
     h: 560,
-    top: 44,
     prose: [
       '<p class="ill-refs">Frames are precomputed by <a href="https://github.com/sylqiu/sylqiu-site/blob/main/src/content/kv_cache_pseudocode/sim.py"><code>sim.py</code></a>, which runs the implementation in §11; the page only replays the recorded states. <a href="https://github.com/sylqiu/sylqiu-site/tree/main/src/content/kv_cache_pseudocode">source</a></p>',
     ],
@@ -452,12 +451,11 @@ const kvCache: SceneFactory = (host) => {
     if (attnTimer !== null) {
       window.clearInterval(attnTimer);
       attnTimer = null;
-      render();
+      renderSection(0);
       return;
     }
     step = 1;
     attnToken = 0;
-    render();
     attnTimer = window.setInterval(() => {
       if (attnToken < n - 1) {
         attnToken += 1;
@@ -465,8 +463,9 @@ const kvCache: SceneFactory = (host) => {
         if (attnTimer !== null) window.clearInterval(attnTimer);
         attnTimer = null;
       }
-      render();
+      renderSection(0);
     }, 700);
+    renderSection(0);
   }
 
   let preStage = 0;
@@ -482,12 +481,23 @@ const kvCache: SceneFactory = (host) => {
   let pdLong = false;
   let dead = false;
   let timer: number | null = null;
+  let lastChipPointer = 0;
+
+  let currentControls: SvgControls | null = null;
+  let currentSecIdx = 0;
+  const mid = (suffix: "a" | "t" | "d" | "g" | "w"): string => "url(#arw-" + suffix + "-" + currentSecIdx + ")";
 
   const root = document.createElement("div");
   root.className = "ill";
 
-
-  const secEls: Array<{ svg: SVGSVGElement; cards: HTMLElement; ctl: HTMLElement; prose: HTMLElement | null }> = [];
+  const secEls: Array<{
+    svg: SVGSVGElement;
+    art: SVGGElement;
+    controls: SvgControls;
+    cards: HTMLElement;
+    ctl: HTMLElement;
+    prose: HTMLElement | null;
+  }> = [];
   SECS.forEach((sec, secIndex) => {
     const section = document.createElement("section");
     section.className = "ill-sec";
@@ -504,7 +514,22 @@ const kvCache: SceneFactory = (host) => {
     blurb.textContent = sec.blurb;
     const fig = document.createElement("div");
     fig.className = "ill-fig";
-    const svg = s("svg", { viewBox: "0 -" + (sec.top || 0) + " " + VB_W + " " + (sec.h + (sec.top || 0)), role: "img", "aria-label": sec.title });
+    const svg = s("svg", {
+      viewBox: "0 -" + (sec.top || 0) + " " + VB_W + " " + (sec.h + (sec.top || 0)),
+      role: sec.id === "pseudocode" ? "img" : "group",
+      "aria-label": sec.title,
+    });
+    const defs = s("defs");
+    defs.append(
+      marker("arw-a-" + secIndex, C.accent),
+      marker("arw-t-" + secIndex, C.teal),
+      marker("arw-d-" + secIndex, C.dim),
+      marker("arw-g-" + secIndex, C.ok),
+      marker("arw-w-" + secIndex, C.warn),
+    );
+    const art = s("g", { class: "ill-art" });
+    svg.append(defs, art);
+    const controls = attachSvgControls(svg, art);
     fig.appendChild(svg);
     const cards = document.createElement("div");
     cards.className = "ill-cards";
@@ -518,7 +543,7 @@ const kvCache: SceneFactory = (host) => {
       section.appendChild(proseEl);
     }
     root.appendChild(section);
-    secEls.push({ svg, cards, ctl: secCtl, prose: proseEl });
+    secEls.push({ svg, art, controls, cards, ctl: secCtl, prose: proseEl });
   });
 
   host.appendChild(root);
@@ -537,7 +562,7 @@ const kvCache: SceneFactory = (host) => {
   const SQ_PITCH = 28;
 
   /* one square is one vector; a row of squares is a list over positions */
-  function sqList(art: SVGSVGElement, y: number, count: number, color: string, label: string, filled = count): void {
+  function sqList(art: SVGElement, y: number, count: number, color: string, label: string, filled = count): void {
     const rowW = count * SQ_PITCH - 6;
     const x0 = MID - rowW / 2;
     art.appendChild(txt(40, y + SQ / 2 + 3, label, { size: 10, fill: color }));
@@ -555,16 +580,20 @@ const kvCache: SceneFactory = (host) => {
   const attnVec = (l: number, h: number, p: number): Vec => cachedVec("a:" + l + ":" + h + ":" + p, () => unit((i) => gauss(l, h, p, i, 99)));
 
   /* a button drawn inside the figure it controls */
-  function svgBtn(art: SVGSVGElement, x: number, y: number, w: number, label: string, onClick: () => void, on = true): void {
-    const color = on ? C.accent : C.dim;
-    const g = s("g", { cursor: on ? "pointer" : "default", class: "ill-svg-btn" });
-    g.appendChild(s("rect", { x, y, width: w, height: 26, rx: 13, fill: color, "fill-opacity": on ? 0.12 : 0.06, stroke: color }));
-    g.appendChild(txt(x + w / 2, y + 17, label, { anchor: "middle", size: 10.5, fill: color, weight: 600 }));
-    if (on) g.addEventListener("click", onClick);
-    art.appendChild(g);
+  function svgBtn(
+    _art: SVGElement,
+    x: number,
+    y: number,
+    w: number,
+    label: string,
+    onClick: () => void,
+    on = true,
+    opts?: SvgButtonOpts,
+  ): void {
+    currentControls?.button(x, y, w, label, onClick, true, { ...opts, disabled: !on });
   }
 
-  function drawLayer(art: SVGSVGElement): void {
+  function drawLayer(art: SVGElement): void {
     const t = Math.min(attnToken, n - 1);
     const weights = attention(layer, head, t);
     const wMax = weights.length > 0 ? Math.max.apply(null, weights) : 1;
@@ -577,16 +606,42 @@ const kvCache: SceneFactory = (host) => {
     const o3 = BLOCK.outY + 82;
 
     STEPS.forEach((st, i) => {
-      const x = 20 + i * 236;
+      const x = 20 + i * 230;
       const on = i === step;
-      const g = s("g", { cursor: "pointer" });
-      g.addEventListener("click", () => {
+      const g = s("g", {
+        cursor: "pointer",
+        class: "ill-svg-chip",
+        role: "tab",
+        "aria-selected": on ? "true" : "false",
+        tabindex: "0",
+      });
+      const selectSlide = (): void => {
+        if (attnTimer !== null) {
+          window.clearInterval(attnTimer);
+          attnTimer = null;
+        }
         step = i;
         attnToken = Math.min(2, n - 1);
-        render();
+        renderSection(0);
+      };
+      g.addEventListener("pointerdown", (event) => {
+        lastChipPointer = Date.now();
+        event.preventDefault();
+        selectSlide();
+      });
+      g.addEventListener("click", (event) => {
+        if (Date.now() - lastChipPointer < 700) return;
+        event.preventDefault();
+        selectSlide();
+      });
+      g.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          selectSlide();
+        }
       });
       g.appendChild(
-        s("rect", { x, y: 16, width: 224, height: 34, rx: 8, fill: on ? C.accent : C.panel, "fill-opacity": on ? 0.18 : 0.5, stroke: on ? C.accent : C.line, "stroke-width": on ? 1.6 : 1 }),
+        s("rect", { x, y: 16, width: 220, height: 34, rx: 8, fill: on ? C.accent : C.panel, "fill-opacity": on ? 0.18 : 0.5, stroke: on ? C.accent : C.line, "stroke-width": on ? 1.6 : 1 }),
       );
       g.appendChild(txt(x + 12, 38, st.chip, { size: 11, fill: on ? C.fg : C.dim, weight: on ? 700 : 400 }));
       art.appendChild(g);
@@ -600,15 +655,15 @@ const kvCache: SceneFactory = (host) => {
     blockBox(BLOCK.opY, BLOCK.opH, "step " + (step + 1) + " of 3", C.accent);
     blockBox(BLOCK.outY, BLOCK.outH, "output", C.dim);
     art.appendChild(txt(688, BLOCK.outY + 19, layer + "." + head, { anchor: "end", size: 9.5 }));
-    arrow(art, MID, BLOCK.inY + BLOCK.inH + 4, MID, BLOCK.opY - 4, C.dim, "arw-d");
-    arrow(art, MID, BLOCK.opY + BLOCK.opH + 4, MID, BLOCK.outY - 4, C.dim, "arw-d");
+    arrow(art, MID, BLOCK.inY + BLOCK.inH + 4, MID, BLOCK.opY - 4, C.dim, mid("d"));
+    arrow(art, MID, BLOCK.opY + BLOCK.opH + 4, MID, BLOCK.outY - 4, C.dim, mid("d"));
 
     /* ------------------------------ step 1 ------------------------------ */
     if (step === 0) {
       sqList(art, r2, n, C.fg, "h_[t]");
       art.appendChild(s("rect", { x: 210, y: 230, width: 300, height: 32, rx: 7, fill: C.panel2, stroke: C.line }));
       art.appendChild(txt(224, 251, "RMSNorm", { size: 11, fill: C.fg }));
-      arrow(art, MID, 266, MID, 300, C.dim, "arw-d");
+      arrow(art, MID, 266, MID, 300, C.dim, mid("d"));
       const projs = [
         { label: T`q_t = W_Q h_t`, color: C.accent },
         { label: T`k_t = W_K h_t`, color: C.purple },
@@ -638,14 +693,23 @@ const kvCache: SceneFactory = (host) => {
       const cx = (p: number): number => x0 + p * cpitch + chipW / 2;
       const kY = 280;
       const qY = 336;
-      art.appendChild(txt(216, kY + 15, "k_[t]", { anchor: "end", size: 9.5, fill: C.purple }));
+      art.appendChild(txt(40, kY + 15, "k_[t]", { anchor: "start", size: 9.5, fill: C.purple }));
 
-      art.appendChild(txt(32, 222, "one step per token: dot the keys, mix the values", { size: 10, fill: C.teal, weight: 600 }));
+      art.appendChild(txt(106, 215, "one step per token: dot the keys, mix the values", { size: 10, fill: C.teal, weight: 600 }));
       svgBtn(art, 500, 206, 190, attnTimer !== null ? "❚❚ Pause" : "▶ Animate attention", toggleAttn);
 
       if (t < n - 1) {
-        art.appendChild(s("rect", { x: cx(t + 1) - 8, y: 244, width: (n - t - 1) * cpitch + 8, height: 122, rx: 6, fill: C.panel2, "fill-opacity": 0.3, stroke: C.warn, "stroke-dasharray": "4 3" }));
-        art.appendChild(txt(x0 + rowW - 6, 358, "blocked · p > t", { anchor: "end", size: 9.5, fill: C.warn }));
+        const rem = n - t - 1;
+        const bx = x0 + (t + 1) * cpitch - 4;
+        const bw = rem * cpitch + 4;
+        art.appendChild(s("rect", { x: bx, y: 244, width: bw, height: 122, rx: 6, fill: C.panel2, "fill-opacity": 0.3, stroke: C.warn, "stroke-dasharray": "4 3" }));
+        if (rem >= 3) {
+          art.appendChild(txt(bx + bw - 6, 358, "blocked · p > t", { anchor: "end", size: 9.5, fill: C.warn }));
+        } else if (rem === 2) {
+          art.appendChild(txt(bx + bw / 2, 358, "blocked · p > t", { anchor: "middle", size: 8.2, fill: C.warn }));
+        } else {
+          art.appendChild(txt(bx + bw / 2, 358, "blocked", { anchor: "middle", size: 8, fill: C.warn }));
+        }
       }
 
       for (let p = 0; p < n; p++) {
@@ -660,26 +724,29 @@ const kvCache: SceneFactory = (host) => {
       }
 
       for (let p = 0; p <= t; p++) {
-        const r = t > 0 ? rel(weights[p]) : 1;
+        const r = rel(weights[p]);
         art.appendChild(s("line", { x1: cx(t), y1: qY, x2: cx(p), y2: kY + 22, stroke: C.accent, "stroke-width": 0.8 + 4.5 * r, opacity: 0.45 + 0.55 * r }));
       }
       art.appendChild(s("rect", { x: cx(t) - 13, y: qY, width: 26, height: 26, rx: 6, fill: C.accent, "fill-opacity": 0.3, stroke: C.fg }));
       art.appendChild(txt(cx(t), qY + 17, String(t), { anchor: "middle", size: 8, mono: true, fill: C.fg }));
-      art.appendChild(txt(cx(t), qY + 42, "q_t", { anchor: "middle", size: 9.5, fill: C.accent }));
-      art.appendChild(txt(32, qY + 40, "Causal: token " + t + " reads 0 … " + t + ".", { size: 10.5, fill: C.fg }));
+      art.appendChild(txt(cx(t) - 18, qY + 17, "q_t", { anchor: "end", size: 9.5, fill: C.accent }));
 
       const barX = 250;
       const vX = 306;
-      const rowPitch = 18;
       const ry = 392;
-      art.appendChild(txt(barX, ry - 14, "a_{t,p}", { size: 9.5, fill: C.warn }));
-      art.appendChild(txt(vX, ry - 14, "v_[t]", { size: 9.5, fill: C.teal }));
+      const availH = BLOCK.opY + BLOCK.opH - 12 - ry;
+      const rowPitch = Math.min(16, Math.floor(availH / Math.max(1, n)));
+      const rowH = Math.max(8, Math.min(12, rowPitch - 3));
+      art.appendChild(txt(32, ry + 12, "Causal: token " + t + " reads 0 … " + t + ".", { size: 10.5, fill: C.fg }));
+      tex(art, barX, ry - 10, T`a_{t,p}`, { size: 9.5, color: C.warn });
+      art.appendChild(txt(vX, ry - 10, "v_[t]", { size: 9.5, fill: C.teal }));
       for (let p = 0; p < n; p++) {
         const allowed = p <= t;
-        const r = allowed && t > 0 ? rel(weights[p]) : allowed ? 1 : 0;
-        art.appendChild(s("rect", { x: barX, y: ry + p * rowPitch, width: allowed ? 6 + 34 * r : 2, height: 13, rx: 2, fill: C.warn, "fill-opacity": allowed ? 0.8 : 0.15 }));
-        art.appendChild(s("rect", { x: vX, y: ry + p * rowPitch, width: 16, height: 13, rx: 3, fill: C.teal, "fill-opacity": allowed ? 0.2 + 0.65 * r : 0.06, stroke: C.teal, "stroke-width": 1, opacity: allowed ? 1 : 0.3 }));
-        art.appendChild(txt(vX + 8, ry + p * rowPitch + 11, String(p), { anchor: "middle", size: 7.5, mono: true, fill: C.fg, opacity: allowed ? 1 : 0.4 }));
+        const r = allowed ? rel(weights[p]) : 0;
+        const py = ry + p * rowPitch;
+        art.appendChild(s("rect", { x: barX, y: py, width: allowed ? 6 + 34 * r : 2, height: rowH, rx: 2, fill: C.warn, "fill-opacity": allowed ? 0.8 : 0.15 }));
+        art.appendChild(s("rect", { x: vX, y: py, width: 16, height: rowH, rx: 3, fill: C.teal, "fill-opacity": allowed ? 0.2 + 0.65 * r : 0.06, stroke: C.teal, "stroke-width": 1, opacity: allowed ? 1 : 0.3 }));
+        art.appendChild(txt(vX + 8, py + rowH * 0.78, String(p), { anchor: "middle", size: Math.min(7.5, rowH - 1.5), mono: true, fill: C.fg, opacity: allowed ? 1 : 0.4 }));
       }
       tex(art, 384, ry + 34, T`o_t = Σ_p a_{t,p} v_p`, { size: 11.5, color: C.teal });
       art.appendChild(txt(384, ry + 56, "step " + (t + 1) + " of " + n, { size: 10, fill: C.dim }));
@@ -692,7 +759,7 @@ const kvCache: SceneFactory = (host) => {
       sqList(art, r2, n, C.ok, "o_[t]");
       art.appendChild(s("rect", { x: 210, y: 230, width: 300, height: 30, rx: 7, fill: C.panel2, stroke: C.line }));
       art.appendChild(txt(224, 250, "RMSNorm", { size: 11, fill: C.fg }));
-      arrow(art, MID, 262, MID, 292, C.dim, "arw-d");
+      arrow(art, MID, 262, MID, 292, C.dim, mid("d"));
       const bars = [
         { y: 292, x: 40, w: 640, label: "up-projection" },
         { y: 336, x: 200, w: 320, label: "bottleneck" },
@@ -710,11 +777,11 @@ const kvCache: SceneFactory = (host) => {
           stroke: C.ok,
           "stroke-width": 1.4,
           "stroke-dasharray": "5 4",
-          "marker-end": "url(#arw-g)",
+          "marker-end": mid("g"),
         }),
       );
       art.appendChild(txt(44, 192, "residual · the step input, unchanged", { size: 9.5, fill: C.ok }));
-      arrow(art, MID, 414, MID, 502, C.purple, "arw-d");
+      arrow(art, MID, 414, MID, 502, C.purple, mid("d"));
       art.appendChild(s("circle", { cx: MID, cy: 512, r: 9, fill: C.panel2, stroke: C.ok, "stroke-width": 1.4 }));
       art.appendChild(txt(MID, 516, "+", { anchor: "middle", size: 13, fill: C.ok, weight: 700 }));
       art.appendChild(txt(MID + 18, 516, "residual", { size: 9.5, fill: C.ok }));
@@ -724,7 +791,7 @@ const kvCache: SceneFactory = (host) => {
 
   /* ------------------------------ section 2 ----------------------------- */
 
-  function drawLoop(art: SVGSVGElement): void {
+  function drawLoop(art: SVGElement): void {
     const w = 50;
     const pitch = STEP_CHIPS;
     const x0 = 20;
@@ -748,8 +815,8 @@ const kvCache: SceneFactory = (host) => {
     art.appendChild(s("rect", { x: 240, y: btop, width: 240, height: 44, rx: 9, fill: C.panel, stroke: C.line }));
     art.appendChild(txt(360, btop + 19, "transformer · " + LAYERS + " layers here", { anchor: "middle", size: 11, fill: C.fg }));
     art.appendChild(txt(360, btop + 34, "attention + MLP at every position", { anchor: "middle", size: 9.5 }));
-    arrow(art, cx, y + h + 6, cx, btop - 6, C.dim, "arw-d");
-    arrow(art, cx, btop + h + 6, cx, 168, C.dim, "arw-d");
+    arrow(art, cx, y + h + 6, cx, btop - 6, C.dim, mid("d"));
+    arrow(art, cx, btop + 44 + 6, cx, 168, C.dim, mid("d"));
 
     const probs = distribution(n);
     const base = 322;
@@ -782,30 +849,49 @@ const kvCache: SceneFactory = (host) => {
       label.textContent = TEXT[i];
       art.appendChild(label);
       art.appendChild(txt(bx + bw / 2, top - 5, p.toFixed(2), { anchor: "middle", size: 9, mono: true, fill: on ? C.accent : C.dim }));
-      if (on) art.appendChild(txt(bx + bw / 2, top + 15, "sampled", { anchor: "middle", size: 9.5, fill: "#0b1220", weight: 700 }));
+      if (on) art.appendChild(txt(bx + bw / 2, top + 15, "sampled", { anchor: "middle", size: 8.2, fill: "#0b1220", weight: 700 }));
     });
     art.appendChild(s("line", { x1: bx0 - 4, y1: base, x2: bx0 + MAX_N * bpitch - 8, y2: base, stroke: C.line }));
-    art.appendChild(s("path", {
-      d: "M " + (x0 + n * pitch + w / 2) + " " + (y + h + 6) + " C " + (x0 + n * pitch + w / 2) + " 372 " + (bx0 + argmax * bpitch + bw / 2) + " 372 " + (bx0 + argmax * bpitch + bw / 2) + " " + (base + 34),
-      fill: "none",
-      stroke: C.ok,
-      "stroke-width": 1.2,
-      "stroke-dasharray": "4 3",
-      "marker-end": "url(#arw-g)",
-    }));
-    svgBtn(art, 20, -36, 190, flash ? "sampling…" : n >= MAX_N ? "↺ Restart the loop" : "▶ Sample next token", animateAppend);
+    if (n < MAX_N) {
+      const sx = bx0 + argmax * bpitch + bw - 4;
+      const tx = x0 + n * pitch + w + 5;
+      const ty = y + h / 2;
+      const rx = 706;
+      const bot = 370;
+      const r = 6;
+      const d =
+        "M " + sx + " " + (base + 2) +
+        " L " + sx + " " + (bot - r) +
+        " Q " + sx + " " + bot + " " + (sx + r) + " " + bot +
+        " L " + (rx - r) + " " + bot +
+        " Q " + rx + " " + bot + " " + rx + " " + (bot - r) +
+        " L " + rx + " " + (ty + r) +
+        " Q " + rx + " " + ty + " " + (rx - r) + " " + ty +
+        " L " + tx + " " + ty;
+      art.appendChild(s("path", {
+        d,
+        fill: "none",
+        stroke: C.ok,
+        "stroke-width": 1.2,
+        "stroke-dasharray": "4 3",
+        "marker-end": mid("g"),
+      }));
+    }
+    svgBtn(art, 20, -36, 190, flash ? "sampling…" : n >= MAX_N ? "↺ Restart the loop" : "▶ Sample next token", animateAppend, !flash);
     svgBtn(art, 232, -36, 96, "↺ Reset", () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
       n = MIN_N;
       flash = false;
-      render();
+      renderPromptSections();
     });
-
-
   }
   /* --------------------------- sections 3 and 4 -------------------------- */
 
   /* prefill: the prompt enters at once and every position is attended in one pass */
-  function drawPrefill(art: SVGSVGElement): void {
+  function drawPrefill(art: SVGElement): void {
     const st = preStage;
     const hasKV = st >= 1;
     const hasDots = st >= 2;
@@ -818,8 +904,8 @@ const kvCache: SceneFactory = (host) => {
     box(20, 106, "input", C.dim);
     box(154, 316, "Forward the whole prompt at once", C.accent);
     box(498, 114, "output", C.dim);
-    arrow(art, MID, 130, MID, 150, C.dim, "arw-d");
-    arrow(art, MID, 474, MID, 494, C.dim, "arw-d");
+    arrow(art, MID, 130, MID, 150, C.dim, mid("d"));
+    arrow(art, MID, 474, MID, 494, C.dim, mid("d"));
 
     svgBtn(art, 20, -36, 150, preTimer !== null ? "❚❚ Pause" : "▶ Prefill", togglePrefill);
     svgBtn(art, 180, -36, 96, "↺ Reset", resetPrefill);
@@ -867,7 +953,7 @@ const kvCache: SceneFactory = (host) => {
   }
 
   /* decode: picks up where prefill stopped; the cache rows never change, only the new query is computed */
-  function drawDecode(art: SVGSVGElement): void {
+  function drawDecode(art: SVGElement): void {
     const done = Math.min(decoded, DEC_STEPS);
     const pos = n + done;
     const weights = attention(layer, head, pos);
@@ -875,7 +961,7 @@ const kvCache: SceneFactory = (host) => {
     const rel = (w: number): number => Math.min(1, w / wMax);
     const genTok = (p: number): string => {
       if (p < n) return TEXT[p];
-      const probs = distribution(p - 1);
+      const probs = distribution(p);
       let best = 0;
       probs.forEach((v, i) => {
         if (v > probs[best]) best = i;
@@ -890,8 +976,8 @@ const kvCache: SceneFactory = (host) => {
     box(20, 106, "input", C.dim);
     box(154, 316, "decode one token per step", C.teal);
     box(498, 114, "output", C.dim);
-    arrow(art, MID, 130, MID, 150, C.dim, "arw-d");
-    arrow(art, MID, 474, MID, 494, C.dim, "arw-d");
+    arrow(art, MID, 130, MID, 150, C.dim, mid("d"));
+    arrow(art, MID, 474, MID, 494, C.dim, mid("d"));
     svgBtn(art, 20, -36, 150, decTimer !== null ? "❚❚ Pause" : "▶ Decode", toggleDecode);
     svgBtn(art, 180, -36, 96, "Step ▸", stepDecode, done < DEC_STEPS);
     svgBtn(art, 286, -36, 96, "↺ Reset", resetDecode);
@@ -943,7 +1029,7 @@ const kvCache: SceneFactory = (host) => {
       const fromPrompt = p < n;
       const pending = p === pos;
       art.appendChild(s("rect", { x: x0 + p * cpitch, y: chipY, width: chipW, height: 24, rx: 6, fill: pending ? C.teal : C.panel, "fill-opacity": pending ? 0.2 : 1, stroke: pending ? C.teal : C.line }));
-      art.appendChild(txt(cx(p), chipY + 16, genTok(p), { anchor: "middle", size: 8, mono: true, fill: pending ? C.fg : C.dim }));
+      art.appendChild(txt(cx(p), chipY + 16, genTok(p), { anchor: "middle", size: 7.2, mono: true, fill: pending ? C.fg : C.dim }));
       art.appendChild(s("rect", { x: cx(p) - 10, y: kY, width: 20, height: 20, rx: 5, fill: C.purple, "fill-opacity": pending ? 0.4 : fromPrompt ? 0.22 : 0.34, stroke: C.purple, opacity: pending ? 1 : fromPrompt ? 0.8 : 1 }));
       art.appendChild(txt(cx(p), kY + 14, String(p), { anchor: "middle", size: 7.5, mono: true, fill: C.fg, opacity: pending ? 1 : fromPrompt ? 0.75 : 1 }));
       art.appendChild(s("rect", { x: cx(p) - 10, y: vY, width: 20, height: 20, rx: 5, fill: C.teal, "fill-opacity": pending ? 0.4 : fromPrompt ? 0.22 : 0.34, stroke: C.teal, opacity: pending ? 1 : fromPrompt ? 0.8 : 1 }));
@@ -964,8 +1050,8 @@ const kvCache: SceneFactory = (host) => {
     art.appendChild(txt(32, 424, "everything left of the dashed line came from prefill KV cache", { size: 10.5, fill: C.fg }));
     art.appendChild(txt(32, 448, "each step appends one more KV cache", { size: 10.5, fill: C.teal }));
 
-    const opitch = Math.min(38, Math.floor(643 / count));
-    const ox0 = MID - (count * opitch - 4) / 2;
+    const opitch = Math.min(34, Math.floor(580 / count));
+    const ox0 = Math.max(82, MID - (count * opitch - 4) / 2);
     art.appendChild(txt(40, 553, "o_[t]", { size: 10, fill: C.ok }));
     for (let p = 0; p <= pos; p++) {
       const pending = p === pos;
@@ -987,7 +1073,7 @@ const kvCache: SceneFactory = (host) => {
   ];
   const NAIVE_WAIT = { name: "D", len: 6, color: C.ok };
 
-  function drawNaive(art: SVGSVGElement): void {
+  function drawNaive(art: SVGElement): void {
     const admitted = Math.min(naiveStep, NAIVE_REQS.length);
     const dFailed = naiveStep > NAIVE_REQS.length;
     const reserved = admitted * NAIVE_MAX;
@@ -1130,7 +1216,7 @@ const kvCache: SceneFactory = (host) => {
     return rows.map((r) => ({ ...r, map: r.map.slice(0, Math.ceil(r.len / PAGE_BLOCK)) }));
   }
 
-  function drawPaged(art: SVGSVGElement): void {
+  function drawPaged(art: SVGElement): void {
     svgBtn(art, 20, -36, 180, "▶ Decode iteration", stepPaged, pageDecoded < 3);
     svgBtn(art, 210, -36, 130, pageD ? "D admitted" : "＋ Admit D", admitD, !pageD);
     svgBtn(art, 350, -36, 96, "↺ Reset", resetPaged);
@@ -1263,12 +1349,20 @@ const kvCache: SceneFactory = (host) => {
     return BATCH_ROWS.filter((r) => iter >= r.p && iter <= r.d1);
   }
 
-  function drawBatching(art: SVGSVGElement): void {
-    svgBtn(art, 20, -36, 150, batchTimer !== null ? "❚❚ Pause" : "▶ Run", toggleBatch, batchIter < BATCH_N || batchTimer !== null);
+  function drawBatching(art: SVGElement): void {
+    svgBtn(
+      art,
+      20,
+      -36,
+      150,
+      batchTimer !== null ? "❚❚ Pause" : batchIter >= BATCH_N ? "↺ Replay" : "▶ Run",
+      toggleBatch,
+      true,
+    );
     svgBtn(art, 180, -36, 96, "Step ▸", stepBatch, batchIter < BATCH_N);
     svgBtn(art, 286, -36, 96, "↺ Reset", resetBatch);
     art.appendChild(txt(20, 12, "iteration-level schedule · one column per forward pass", { size: 10.5, fill: C.fg }));
-    art.appendChild(txt(520, 12, "P = prefill · D = decode · queue = waiting", { size: 9.5, fill: C.dim }));
+    art.appendChild(txt(700, 12, "P = prefill · D = decode · queue = waiting", { anchor: "end", size: 9.5, fill: C.dim }));
 
     const x0 = 100;
     const colW = 72;
@@ -1387,7 +1481,7 @@ const kvCache: SceneFactory = (host) => {
     return null;
   }
 
-  function drawSharing(art: SVGSVGElement): void {
+  function drawSharing(art: SVGElement): void {
     svgBtn(art, 20, -36, 118, "Append A ▸", () => appendShare("A"), shareA < SHARE_MAX);
     svgBtn(art, 148, -36, 118, "Append B ▸", () => appendShare("B"), shareB < SHARE_MAX);
     svgBtn(art, 276, -36, 96, "↺ Reset", resetShare);
@@ -1537,7 +1631,7 @@ const kvCache: SceneFactory = (host) => {
     return RADIX_NODES.find((n) => n.id === id) as RadixNode;
   }
 
-  function drawRadix(art: SVGSVGElement): void {
+  function drawRadix(art: SVGElement): void {
     svgBtn(
       art,
       20,
@@ -1561,9 +1655,11 @@ const kvCache: SceneFactory = (host) => {
       const y2 = nd.y + nd.h / 2;
       const color = nd.createdAt === radixStep && radixStep > 0 ? C.warn : C.ok;
       const d =
-        Math.abs(y1 - y2) < 1
-          ? "M " + x1 + " " + y1 + " L " + x2 + " " + y2
-          : "M " + x1 + " " + y1 + " C " + (x1 + 40) + " " + y1 + ", " + (x2 - 40) + " " + y2 + ", " + x2 + " " + y2;
+        nd.id === "n5"
+          ? "M " + x1 + " " + y1 + " C " + (x1 + 10) + " " + (y1 + 60) + ", " + (x1 + 10) + " " + y2 + ", " + x2 + " " + y2
+          : Math.abs(y1 - y2) < 1
+            ? "M " + x1 + " " + y1 + " L " + x2 + " " + y2
+            : "M " + x1 + " " + y1 + " C " + (x1 + 40) + " " + y1 + ", " + (x2 - 40) + " " + y2 + ", " + x2 + " " + y2;
       art.appendChild(s("path", { d, fill: "none", stroke: color, "stroke-width": 1.3, opacity: 0.75 }));
     }
 
@@ -1635,7 +1731,7 @@ const kvCache: SceneFactory = (host) => {
   const PD_N = 8;
   const PD_ARRIVE = 3;
 
-  function drawDisagg(art: SVGSVGElement): void {
+  function drawDisagg(art: SVGElement): void {
     svgBtn(art, 20, -36, 190, pdLong ? "↺ Reset prompt" : "▶ Send long prompt", togglePd);
     art.appendChild(
       txt(20, 12, pdLong ? "a 256-token prompt arrives at iteration " + PD_ARRIVE : "steady state · only decode is running", { size: 10.5, fill: C.fg }),
@@ -1644,12 +1740,12 @@ const kvCache: SceneFactory = (host) => {
     const x0 = 150;
     const colW = 62;
     const cellW = 54;
-    const cx = (i: number): number => x0 + (i - 1) * colW + cellW / 2;
+    const cx = (i: number): number => x0 + (i - 1) * colW + 4 + cellW / 2;
 
     for (let i = 1; i <= PD_N; i++) {
-      art.appendChild(txt(cx(i), 44, String(i), { anchor: "middle", size: 9, mono: true, fill: C.dim }));
+      art.appendChild(txt(cx(i), 26, String(i), { anchor: "middle", size: 9, mono: true, fill: C.dim }));
     }
-    art.appendChild(txt(700, 58, "iteration (time) →", { anchor: "end", size: 8.5, fill: C.dim }));
+    art.appendChild(txt(700, 26, "iteration (time) →", { anchor: "end", size: 8, fill: C.dim }));
 
     const cell = (i: number, y: number, label: string, color: string, on = true, dashed = false): void => {
       const x = x0 + (i - 1) * colW + 4;
@@ -1672,97 +1768,97 @@ const kvCache: SceneFactory = (host) => {
       );
     };
 
-    art.appendChild(s("rect", { x: 12, y: 26, width: 696, height: 140, rx: 10, fill: C.panel, "fill-opacity": 0.42, stroke: C.line }));
-    art.appendChild(txt(20, 46, "colocated · unchunked", { size: 10.5, weight: 700, fill: C.fg }));
-    art.appendChild(txt(20, 60, "one pool · prefill and decode share a batch", { size: 9, fill: C.dim }));
-    art.appendChild(txt(20, 90, "A/B/C decode", { size: 9.5, fill: C.accent }));
-    art.appendChild(txt(20, 120, "long prompt", { size: 9.5, fill: C.warn }));
+    art.appendChild(s("rect", { x: 12, y: 36, width: 696, height: 136, rx: 10, fill: C.panel, "fill-opacity": 0.42, stroke: C.line }));
+    art.appendChild(txt(20, 54, "colocated · unchunked", { size: 10.5, weight: 700, fill: C.fg }));
+    art.appendChild(txt(20, 68, "one pool · prefill and decode share a batch", { size: 9, fill: C.dim }));
+    art.appendChild(txt(20, 96, "A/B/C decode", { size: 9.5, fill: C.accent }));
+    art.appendChild(txt(20, 126, "long prompt", { size: 9.5, fill: C.warn }));
     for (let i = 1; i <= PD_N; i++) {
       const stalled = pdLong && i >= PD_ARRIVE && i <= PD_ARRIVE + 1;
-      cell(i, 74, stalled ? "stall" : "D", stalled ? C.bad : C.accent, true, stalled);
+      cell(i, 80, stalled ? "stall" : "D", stalled ? C.bad : C.accent, true, stalled);
       if (!pdLong) {
-        cell(i, 104, "—", C.line, false);
+        cell(i, 110, "—", C.line, false);
       } else if (i < PD_ARRIVE) {
-        cell(i, 104, "queue", C.warn, true, true);
+        cell(i, 110, "queue", C.warn, true, true);
       } else if (i <= PD_ARRIVE + 1) {
-        cell(i, 104, "P", C.warn);
+        cell(i, 110, "P", C.warn);
       } else {
-        cell(i, 104, "D", C.ok);
+        cell(i, 110, "D", C.ok);
       }
     }
     art.appendChild(
-      txt(20, 154, pdLong ? "decode stalls for 2 iterations → ITL spike" : "all three requests decode every iteration", { size: 9.5, fill: pdLong ? C.bad : C.dim }),
+      txt(20, 158, pdLong ? "decode stalls for 2 iterations → ITL spike" : "all three requests decode every iteration", { size: 9.5, fill: pdLong ? C.bad : C.dim }),
     );
 
-    art.appendChild(s("rect", { x: 12, y: 304, width: 696, height: 184, rx: 10, fill: C.panel, "fill-opacity": 0.42, stroke: C.line }));
-    art.appendChild(txt(20, 324, "disaggregated", { size: 10.5, weight: 700, fill: C.fg }));
-    art.appendChild(txt(20, 338, "separate pools · KV handoff", { size: 9, fill: C.dim }));
-    art.appendChild(txt(700, 324, "P:D = 1:4 · example", { anchor: "end", size: 9, fill: C.dim }));
-    art.appendChild(txt(20, 374, "prefill P0", { size: 9.5, fill: C.warn }));
-    art.appendChild(txt(20, 404, "decode D0", { size: 9.5, fill: C.accent }));
-    art.appendChild(txt(20, 434, "long prompt", { size: 9.5, fill: C.ok }));
+    art.appendChild(s("rect", { x: 12, y: 182, width: 696, height: 128, rx: 10, fill: C.panel, "fill-opacity": 0.42, stroke: C.line }));
+    art.appendChild(txt(20, 200, "colocated + chunked prefill", { size: 10.5, weight: 700, fill: C.fg }));
+    art.appendChild(txt(20, 214, "same pool · prompt split into chunks", { size: 9, fill: C.dim }));
+    art.appendChild(txt(20, 246, "A/B/C decode", { size: 9.5, fill: C.accent }));
+    art.appendChild(txt(20, 276, "long prompt", { size: 9.5, fill: C.warn }));
     for (let i = 1; i <= PD_N; i++) {
-      if (!pdLong || i < PD_ARRIVE || i > PD_ARRIVE + 1) {
-        cell(i, 360, "—", C.line, false);
-      } else {
-        cell(i, 360, "P", C.warn);
-      }
-      cell(i, 390, "D", C.accent);
+      cell(i, 230, "D", C.accent);
       if (!pdLong) {
-        cell(i, 420, "—", C.line, false);
+        cell(i, 260, "—", C.line, false);
       } else if (i < PD_ARRIVE) {
-        cell(i, 420, "queue", C.warn, true, true);
-      } else if (i <= PD_ARRIVE + 1) {
-        cell(i, 420, "wait", C.dim, true, true);
-      } else {
-        cell(i, 420, "D", C.ok);
-      }
-    }
-    if (pdLong) {
-      art.appendChild(txt(20, 458, "KV blocks move P0 → D0 before the first decode token", { size: 9.5, fill: C.teal }));
-      art.appendChild(txt(20, 474, "decode keeps running if D has capacity · TTFT pays the handoff", { size: 9.5, fill: C.ok }));
-    } else {
-      art.appendChild(txt(20, 458, "no long prompt · both deployments are in steady state", { size: 9.5, fill: C.dim }));
-    }
-
-    art.appendChild(s("rect", { x: 12, y: 176, width: 696, height: 118, rx: 10, fill: C.panel, "fill-opacity": 0.42, stroke: C.line }));
-    art.appendChild(txt(20, 196, "colocated + chunked prefill", { size: 10.5, weight: 700, fill: C.fg }));
-    art.appendChild(txt(20, 210, "same pool · prompt split into chunks", { size: 9, fill: C.dim }));
-    art.appendChild(txt(20, 234, "A/B/C decode", { size: 9.5, fill: C.accent }));
-    art.appendChild(txt(20, 264, "long prompt", { size: 9.5, fill: C.warn }));
-    for (let i = 1; i <= PD_N; i++) {
-      cell(i, 224, "D", C.accent);
-      if (!pdLong) {
-        cell(i, 254, "—", C.line, false);
-      } else if (i < PD_ARRIVE) {
-        cell(i, 254, "queue", C.warn, true, true);
+        cell(i, 260, "queue", C.warn, true, true);
       } else if (i <= PD_ARRIVE + 3) {
-        cell(i, 254, "P", C.warn);
+        cell(i, 260, "P", C.warn);
       } else {
-        cell(i, 254, "D", C.ok);
+        cell(i, 260, "D", C.ok);
       }
     }
     art.appendChild(
-      txt(20, 286, pdLong ? "no decode gaps · the new prompt's first token slips to iteration 7" : "no long prompt · steady state", {
+      txt(20, 298, pdLong ? "no decode gaps · the new prompt's first token slips to iteration 7" : "no long prompt · steady state", {
         size: 9.5,
         fill: pdLong ? C.ok : C.dim,
       }),
     );
 
-    art.appendChild(txt(20, 506, "Why split", { size: 10.5, weight: 700, fill: C.fg }));
-    art.appendChild(txt(20, 522, "prefill is compute-bound; decode is memory-bound", { size: 9.5, fill: C.dim }));
-    art.appendChild(txt(20, 538, "size the two pools independently", { size: 9.5, fill: C.dim }));
-    art.appendChild(txt(20, 554, "chunked prefill is the usual baseline", { size: 9.5, fill: C.dim }));
-    art.appendChild(txt(360, 506, "What it costs", { size: 10.5, weight: 700, fill: C.fg }));
-    art.appendChild(txt(360, 522, "KV transfer adds to TTFT", { size: 9.5, fill: C.dim }));
-    art.appendChild(txt(360, 538, "P:D imbalance can still queue decode", { size: 9.5, fill: C.dim }));
-    art.appendChild(txt(360, 554, "placement, more queues, more failure modes", { size: 9.5, fill: C.dim }));
-    art.appendChild(txt(20, 578, "Chunked prefill avoids the stall without a second pool; it just delays the new prompt's first token.", { size: 9.5, fill: C.dim }));
+    art.appendChild(s("rect", { x: 12, y: 320, width: 696, height: 184, rx: 10, fill: C.panel, "fill-opacity": 0.42, stroke: C.line }));
+    art.appendChild(txt(20, 340, "disaggregated", { size: 10.5, weight: 700, fill: C.fg }));
+    art.appendChild(txt(20, 354, "separate pools · KV handoff", { size: 9, fill: C.dim }));
+    art.appendChild(txt(700, 340, "P:D = 1:4 · example", { anchor: "end", size: 9, fill: C.dim }));
+    art.appendChild(txt(20, 392, "prefill P0", { size: 9.5, fill: C.warn }));
+    art.appendChild(txt(20, 422, "decode D0", { size: 9.5, fill: C.accent }));
+    art.appendChild(txt(20, 452, "long prompt", { size: 9.5, fill: C.ok }));
+    for (let i = 1; i <= PD_N; i++) {
+      if (!pdLong || i < PD_ARRIVE || i > PD_ARRIVE + 1) {
+        cell(i, 376, "—", C.line, false);
+      } else {
+        cell(i, 376, "P", C.warn);
+      }
+      cell(i, 406, "D", C.accent);
+      if (!pdLong) {
+        cell(i, 436, "—", C.line, false);
+      } else if (i < PD_ARRIVE) {
+        cell(i, 436, "queue", C.warn, true, true);
+      } else if (i <= PD_ARRIVE + 1) {
+        cell(i, 436, "wait", C.dim, true, true);
+      } else {
+        cell(i, 436, "D", C.ok);
+      }
+    }
+    if (pdLong) {
+      art.appendChild(txt(20, 474, "KV blocks move P0 → D0 before the first decode token", { size: 9.5, fill: C.teal }));
+      art.appendChild(txt(20, 490, "decode keeps running if D has capacity · TTFT pays the handoff", { size: 9.5, fill: C.ok }));
+    } else {
+      art.appendChild(txt(20, 474, "no long prompt · both deployments are in steady state", { size: 9.5, fill: C.dim }));
+    }
+
+    art.appendChild(txt(20, 524, "Why split", { size: 10.5, weight: 700, fill: C.fg }));
+    art.appendChild(txt(20, 540, "prefill is compute-bound; decode is memory-bound", { size: 9.5, fill: C.dim }));
+    art.appendChild(txt(20, 556, "size the two pools independently", { size: 9.5, fill: C.dim }));
+    art.appendChild(txt(20, 572, "chunked prefill is the usual baseline", { size: 9.5, fill: C.dim }));
+    art.appendChild(txt(360, 524, "What it costs", { size: 10.5, weight: 700, fill: C.fg }));
+    art.appendChild(txt(360, 540, "KV transfer adds to TTFT", { size: 9.5, fill: C.dim }));
+    art.appendChild(txt(360, 556, "P:D imbalance can still queue decode", { size: 9.5, fill: C.dim }));
+    art.appendChild(txt(360, 572, "placement, more queues, more failure modes", { size: 9.5, fill: C.dim }));
+    art.appendChild(txt(20, 598, "Chunked prefill avoids the stall without a second pool; it just delays the new prompt's first token.", { size: 9.5, fill: C.dim }));
   }
 
   /* ----------------------------- section 11 ----------------------------- */
 
-  function drawServingLoop(art: SVGSVGElement): void {
+  function drawServingLoop(art: SVGElement): void {
     const box = (x: number, y: number, w: number, label: string, sub: string, color: string): void => {
       art.appendChild(s("rect", { x, y, width: w, height: 50, rx: 8, fill: C.panel, "fill-opacity": 0.7, stroke: color, "stroke-opacity": 0.7 }));
       art.appendChild(txt(x + 12, y + 21, label, { size: 10.5, weight: 700, fill: C.fg }));
@@ -1774,24 +1870,24 @@ const kvCache: SceneFactory = (host) => {
     box(190, 40, 160, "radix cache", "prefix match · LRU", C.ok);
     box(370, 40, 150, "block manager", "alloc · refcount", C.purple);
     box(540, 40, 150, "handoff", "KV to decode pool", C.teal);
-    arrow(art, 170, 65, 190, 65, C.dim, "arw-d");
-    arrow(art, 350, 65, 370, 65, C.dim, "arw-d");
-    arrow(art, 520, 65, 540, 65, C.dim, "arw-d");
+    arrow(art, 170, 65, 190, 65, C.dim, mid("d"));
+    arrow(art, 350, 65, 370, 65, C.dim, mid("d"));
+    arrow(art, 520, 65, 540, 65, C.dim, mid("d"));
 
     art.appendChild(txt(20, 134, "data plane", { size: 9.5, weight: 700, fill: C.teal }));
     box(20, 150, 150, "attention", "gather K/V by table", C.accent);
     box(190, 150, 160, "KV pool", "physical blocks", C.purple);
     box(370, 150, 150, "prefill / decode", "one iteration", C.ok);
     box(540, 150, 150, "append / evict", "write KV · drop LRU", C.teal);
-    arrow(art, 170, 175, 190, 175, C.dim, "arw-d");
-    arrow(art, 350, 175, 370, 175, C.dim, "arw-d");
-    arrow(art, 520, 175, 540, 175, C.dim, "arw-d");
+    arrow(art, 170, 175, 190, 175, C.dim, mid("d"));
+    arrow(art, 350, 175, 370, 175, C.dim, mid("d"));
+    arrow(art, 520, 175, 540, 175, C.dim, mid("d"));
 
     art.appendChild(
-      s("line", { x1: 95, y1: 90, x2: 95, y2: 150, stroke: C.accent, "stroke-width": 1.2, "stroke-dasharray": "3 3", "marker-end": "url(#arw-a)" }),
+      s("line", { x1: 95, y1: 90, x2: 95, y2: 150, stroke: C.accent, "stroke-width": 1.2, "stroke-dasharray": "3 3", "marker-end": mid("a") }),
     );
     art.appendChild(txt(105, 124, "block table / batch", { size: 8.5, fill: C.dim }));
-    arrow(art, 690, 220, 20, 220, C.dim, "arw-d");
+    arrow(art, 690, 220, 20, 220, C.dim, mid("d"));
     art.appendChild(txt(355, 236, "next iteration", { anchor: "middle", size: 8.5, fill: C.dim }));
   }
 
@@ -1810,7 +1906,7 @@ const kvCache: SceneFactory = (host) => {
   function toggleSim(): void {
     if (simPlaying) {
       stopSim();
-      render();
+      renderSection(11);
       return;
     }
     if (simStep >= SIM_TOTAL) simStep = 0;
@@ -1820,18 +1916,18 @@ const kvCache: SceneFactory = (host) => {
       if (simStep >= SIM_TOTAL) {
         simPlaying = false;
         simTimer = null;
-        render();
+        renderSection(11);
         return;
       }
       simStep += 1;
-      render();
+      renderSection(11);
       simTimer = window.setTimeout(tick, 750);
     };
     simTimer = window.setTimeout(tick, 450);
-    render();
+    renderSection(11);
   }
 
-  function drawSimulator(art: SVGSVGElement): void {
+  function drawSimulator(art: SVGElement): void {
     const { blocks, seqs, log } = simState(simStep);
     const seqColor = (id: string): string => (id === "A" ? C.accent : id === "B" ? C.ok : C.purple);
     const blockColor = (block: SimBlock): string => (block.owners.length > 1 ? C.warn : block.owners.length === 1 ? seqColor(block.owners[0]) : C.dim);
@@ -1874,20 +1970,20 @@ const kvCache: SceneFactory = (host) => {
       art.appendChild(txt(x + 8, y + 64, block.fill + "/4", { size: 8, fill: C.dim }));
     });
 
-    art.appendChild(s("rect", { x: 360, y: 220, width: 390, height: 260, rx: 9, fill: C.panel, "fill-opacity": 0.45, stroke: C.line }));
-    art.appendChild(txt(372, 242, "event log", { size: 9.5, weight: 700, fill: C.dim }));
+    art.appendChild(s("rect", { x: 350, y: 220, width: 352, height: 260, rx: 9, fill: C.panel, "fill-opacity": 0.45, stroke: C.line }));
+    art.appendChild(txt(362, 242, "event log", { size: 9.5, weight: 700, fill: C.dim }));
     const shown = log.slice(-7);
     if (shown.length === 0) {
-      art.appendChild(txt(372, 266, "the schedule starts empty", { size: 9.5, fill: C.dim }));
+      art.appendChild(txt(362, 266, "the schedule starts empty", { size: 9.5, fill: C.dim }));
     } else {
       shown.forEach((line, i) => {
-        art.appendChild(txt(372, 266 + i * 23, String(log.length - shown.length + i + 1).padStart(2, "0") + " · " + line, { size: 9.5, fill: i === shown.length - 1 ? C.fg : C.dim }));
+        art.appendChild(txt(362, 266 + i * 23, String(log.length - shown.length + i + 1).padStart(2, "0") + " · " + line, { size: 9.5, fill: i === shown.length - 1 ? C.fg : C.dim }));
       });
     }
 
-    svgBtn(art, 20, 500, 86, "▶ Step", () => { stopSim(); if (simStep < SIM_TOTAL) simStep += 1; render(); });
+    svgBtn(art, 20, 500, 86, "▶ Step", () => { stopSim(); if (simStep < SIM_TOTAL) simStep += 1; renderSection(11); }, simStep < SIM_TOTAL);
     svgBtn(art, 116, 500, 86, simPlaying ? "⏸ Pause" : "▶ Run", () => { toggleSim(); });
-    svgBtn(art, 212, 500, 86, "↺ Reset", () => { stopSim(); simStep = 0; render(); });
+    svgBtn(art, 212, 500, 86, "↺ Reset", () => { stopSim(); simStep = 0; renderSection(11); });
     art.appendChild(txt(20, 548, "A and B share blocks 0–1; A's first decode copies block 1.", { size: 8.5, fill: C.dim }));
   }
 
@@ -1916,17 +2012,17 @@ const kvCache: SceneFactory = (host) => {
 
   function advanceNaive(): void {
     if (naiveStep < 4) naiveStep += 1;
-    render();
+    renderSection(4);
   }
 
   function resetNaive(): void {
     naiveStep = 0;
-    render();
+    renderSection(4);
   }
 
   function stepPaged(): void {
     if (pageDecoded < 3) pageDecoded += 1;
-    render();
+    renderSection(5);
   }
 
   function admitD(): void {
@@ -1934,14 +2030,14 @@ const kvCache: SceneFactory = (host) => {
       pageD = true;
       dAt = pageDecoded;
     }
-    render();
+    renderSection(5);
   }
 
   function resetPaged(): void {
     pageDecoded = 0;
     pageD = false;
     dAt = 0;
-    render();
+    renderSection(5);
   }
 
   function stopBatch(): void {
@@ -1954,33 +2050,33 @@ const kvCache: SceneFactory = (host) => {
   function stepBatch(): void {
     stopBatch();
     if (batchIter < BATCH_N) batchIter += 1;
-    render();
+    renderSection(6);
   }
 
   function toggleBatch(): void {
     if (batchTimer !== null) {
       stopBatch();
-      render();
+      renderSection(6);
       return;
     }
     if (batchIter >= BATCH_N) batchIter = 0;
-    render();
     batchTimer = window.setInterval(() => {
       if (batchIter < BATCH_N) {
         batchIter += 1;
-        render();
+        renderSection(6);
       }
       if (batchIter >= BATCH_N) {
         stopBatch();
-        render();
+        renderSection(6);
       }
     }, 760);
+    renderSection(6);
   }
 
   function resetBatch(): void {
     stopBatch();
     batchIter = 0;
-    render();
+    renderSection(6);
   }
 
   function appendShare(side: "A" | "B"): void {
@@ -1993,29 +2089,29 @@ const kvCache: SceneFactory = (host) => {
       if (cowBy === null) cowBy = "B";
       shareB += 1;
     }
-    render();
+    renderSection(7);
   }
 
   function resetShare(): void {
     shareA = SHARE_PREFIX;
     shareB = SHARE_PREFIX;
     cowBy = null;
-    render();
+    renderSection(7);
   }
 
   function stepRadix(): void {
     if (radixStep < RADIX_REQS.length) radixStep += 1;
-    render();
+    renderSection(8);
   }
 
   function resetRadix(): void {
     radixStep = 0;
-    render();
+    renderSection(8);
   }
 
   function togglePd(): void {
     pdLong = !pdLong;
-    render();
+    renderSection(9);
   }
 
   /* ------------------------------- controls ------------------------------ */
@@ -2024,20 +2120,26 @@ const kvCache: SceneFactory = (host) => {
     if (dead) return;
     n = n >= MAX_N ? MIN_N : n + 1;
     flash = false;
-    render();
+    renderPromptSections();
   }
 
   function animateAppend(): void {
+    if (flash) return;
     if (timer !== null) window.clearTimeout(timer);
-    if (n >= MAX_N) {
+    const resetN = n >= MAX_N;
+    if (resetN) {
       n = MIN_N;
     }
     flash = true;
-    render();
+    if (resetN) {
+      renderPromptSections();
+    } else {
+      renderSection(1);
+    }
     timer = window.setTimeout(() => {
       timer = null;
       appendToken();
-    }, 620);
+    }, Math.round(MOTION.seconds(0.62) * 1000));
   }
 
   function stopPrefill(): void {
@@ -2050,25 +2152,25 @@ const kvCache: SceneFactory = (host) => {
   function togglePrefill(): void {
     if (preTimer !== null) {
       stopPrefill();
-      render();
+      renderSection(2);
       return;
     }
     if (preStage >= 3) preStage = 0;
-    render();
     preTimer = window.setInterval(() => {
       preStage += 1;
       if (preStage >= 3) {
         preStage = 3;
         stopPrefill();
       }
-      render();
+      renderSection(2);
     }, 800);
+    renderSection(2);
   }
 
   function resetPrefill(): void {
     stopPrefill();
     preStage = 0;
-    render();
+    renderSection(2);
   }
 
   function stopDecode(): void {
@@ -2081,79 +2183,102 @@ const kvCache: SceneFactory = (host) => {
   function toggleDecode(): void {
     if (decTimer !== null) {
       stopDecode();
-      render();
+      renderSection(3);
       return;
     }
     if (decoded >= DEC_STEPS) decoded = 0;
-    render();
     decTimer = window.setInterval(() => {
       decoded += 1;
       if (decoded >= DEC_STEPS) {
         decoded = DEC_STEPS;
         stopDecode();
       }
-      render();
+      renderSection(3);
     }, 900);
+    renderSection(3);
   }
 
   function stepDecode(): void {
     stopDecode();
     decoded = Math.min(DEC_STEPS, decoded + 1);
-    render();
+    renderSection(3);
   }
 
   function resetDecode(): void {
     stopDecode();
     decoded = 0;
-    render();
+    renderSection(3);
   }
 
   /* -------------------------------- render ------------------------------- */
 
+  function renderSection(i: number): void {
+    if (dead) return;
+    attnToken = Math.min(attnToken, n - 1);
+    const el = secEls[i];
+    if (!el) return;
+    el.controls.beginFrame();
+    el.art.textContent = "";
+    currentControls = el.controls;
+    currentSecIdx = i;
+    draws[i](el.art);
+    el.controls.endFrame();
+    currentControls = null;
+
+    el.cards.textContent = "";
+    const specs = cardsFor(i);
+    for (const spec of specs) {
+      const card = document.createElement("div");
+      card.className = "ill-card";
+      const key = document.createElement("div");
+      key.className = "k";
+      key.textContent = spec.k;
+      const val = document.createElement("div");
+      val.className = "v";
+      val.textContent = spec.v;
+      card.append(key, val);
+      if (spec.hint) {
+        const hint = document.createElement("div");
+        hint.className = "ill-card-hint";
+        hint.textContent = spec.hint;
+        card.appendChild(hint);
+      }
+      el.cards.appendChild(card);
+    }
+  }
+
+  function renderPromptSections(): void {
+    for (let i = 0; i <= 3; i++) renderSection(i);
+  }
+
   function render(): void {
     if (dead) return;
     attnToken = Math.min(attnToken, n - 1);
-
-    secEls.forEach((el, i) => {
-      el.svg.textContent = "";
-      const defs = s("defs");
-      defs.append(
-        marker("arw-a", C.accent),
-        marker("arw-t", C.teal),
-        marker("arw-d", C.dim),
-        marker("arw-g", C.ok),
-        marker("arw-w", C.warn),
-      );
-      el.svg.appendChild(defs);
-      draws[i](el.svg);
-      el.cards.textContent = "";
-      const specs = cardsFor(i);
-      for (const spec of specs) {
-        const card = document.createElement("div");
-        card.className = "ill-card";
-        const key = document.createElement("div");
-        key.className = "k";
-        key.textContent = spec.k;
-        const val = document.createElement("div");
-        val.className = "v";
-        val.textContent = spec.v;
-        card.append(key, val);
-        if (spec.hint) {
-          const hint = document.createElement("div");
-          hint.className = "ill-card-hint";
-          hint.textContent = spec.hint;
-          card.appendChild(hint);
-        }
-        el.cards.appendChild(card);
-      }
-    });
+    for (let i = 0; i < secEls.length; i++) renderSection(i);
   }
 
   render();
 
   return {
     reset() {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (attnTimer !== null) {
+        window.clearInterval(attnTimer);
+        attnTimer = null;
+      }
+      stopPrefill();
+      stopDecode();
+      stopSim();
+      stopBatch();
       n = MIN_N;
+      flash = false;
+      step = 0;
+      attnToken = Math.min(2, MIN_N - 1);
+      preStage = 0;
+      decoded = 0;
       naiveStep = 0;
       pageDecoded = 0;
       pageD = false;
@@ -2164,17 +2289,21 @@ const kvCache: SceneFactory = (host) => {
       cowBy = null;
       radixStep = 0;
       pdLong = false;
-      stopSim();
       simStep = 0;
-      stopBatch();
       render();
     },
     destroy() {
       dead = true;
-      if (timer !== null) window.clearTimeout(timer);
-      if (attnTimer !== null) window.clearInterval(attnTimer);
-      if (preTimer !== null) window.clearInterval(preTimer);
-      if (decTimer !== null) window.clearInterval(decTimer);
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (attnTimer !== null) {
+        window.clearInterval(attnTimer);
+        attnTimer = null;
+      }
+      stopPrefill();
+      stopDecode();
       stopSim();
       stopBatch();
     },

@@ -18,6 +18,7 @@ import {
   attachSvgControls,
   type TxtOpts,
   type SvgControls,
+  type SvgButtonOpts,
 } from "../lib/illustration-kit.ts";
 
 const VB_W = 720;
@@ -47,8 +48,17 @@ function arrow(art: SVGGElement, x1: number, y1: number, x2: number, y2: number,
   art.appendChild(s("line", { x1, y1, x2, y2, stroke: color, "stroke-width": width, "marker-end": "url(#" + id + ")" }));
 }
 
-function svgBtn(_art: SVGGElement, x: number, y: number, w: number, label: string, onClick: () => void, on = true): void {
-  currentControls?.button(x, y, w, label, onClick, on);
+function svgBtn(
+  _art: SVGGElement,
+  x: number,
+  y: number,
+  w: number,
+  label: string,
+  onClick: () => void,
+  on = true,
+  opts?: SvgButtonOpts,
+): void {
+  currentControls?.button(x, y, w, label, onClick, on, opts);
 }
 
 interface Sec {
@@ -79,14 +89,14 @@ const SECS: Sec[] = [
     title: "Naive implementation",
     blurb:
       "If implemented as above, a sequence of kernels will be launched and the N×N score and probability matrices will be materialized in HBM. The trace shows CPU launches, HBM reads/writes, compute-active time, and the memory and communication traffic bill.",
-    h: 560,
+    h: 492,
   },
   {
     id: "fused",
     title: "Fused attention: one kernel, no intermediates",
     blurb:
       "The same workload through PyTorch's fused SDPA. One kernel reads Q/K/V and writes O; S and P never exist as whole tensors. This is the memory-efficient SM75 path, not exactly FlashAttention, but very close.",
-    h: 500,
+    h: 446,
   },
   {
     id: "tiling",
@@ -555,9 +565,10 @@ const flash: SceneFactory = (host) => {
     blurb.textContent = sec.blurb;
     const fig = document.createElement("div");
     fig.className = "ill-fig";
+    const isStatic = sec.id === "fused" || sec.id === "kernels";
     const svg = s("svg", {
       viewBox: "0 0 " + VB_W + " " + sec.h,
-      role: "img",
+      role: isStatic ? "img" : "group",
       "aria-label": sec.title,
     });
     const art = s("g", { class: "ill-art" });
@@ -623,6 +634,7 @@ const flash: SceneFactory = (host) => {
     while (art.firstChild) art.removeChild(art.firstChild);
     currentArt = art;
     draws[i](art);
+    controls.endFrame();
     currentArt = null;
     currentControls = null;
   }
@@ -718,7 +730,7 @@ const flash: SceneFactory = (host) => {
       txt(x + kw / 2, vy + 19, "V", { anchor: "middle", size: 11, weight: 700, fill: vOn ? C.fg : C.dim, mono: true });
 
       // Step 1: all Q/K pairs merge in one pass.
-      if (attnStep === 1 && phase < 0.9) {
+      if (attnStep === 1 && phase > 0 && phase < 0.9) {
         const qp = { x: qCenter.x + (target.x - qCenter.x) * ease, y: qCenter.y + (target.y - qCenter.y) * ease };
         const kp = { x: target.x, y: ky + 15 + (target.y - (ky + 15)) * ease };
         chip(qp.x, qp.y, "Q", C.accent, 0.95);
@@ -749,8 +761,9 @@ const flash: SceneFactory = (host) => {
         if (merge < 0.98) {
           chip(vx, wy + 10 + (vy + 15 - (wy + 10)) * me, "w", C.ok, 1, 22, 16);
         }
-        if (merge > 0.55) {
-          chip(vx, vy + 15, "w·V", C.purple, 1, 34, 16);
+        const wvOp = clamp01((merge - 0.55) / 0.2) * (1 - clamp01((phase - 0.48) / 0.2));
+        if (wvOp > 0.02) {
+          chip(vx, vy + 15, "w·V", C.purple, wvOp, 34, 16);
         }
         const flow = clamp01((phase - 0.45 - i * 0.05) / 0.5);
         if (flow > 0 && flow < 1) {
@@ -764,12 +777,11 @@ const flash: SceneFactory = (host) => {
       const op = clamp01((phase - 0.2) / 0.25);
       chip(360, 190, "Σ", C.teal, op, 44, 24);
       if (op > 0.2) txt(360, 214, "denominator", { anchor: "middle", size: 7.5, fill: C.teal });
-      const grow = clamp01((phase - 0.42) / 0.58);
-      if (grow > 0) {
-        txt(170, wy + 8, "weights", { size: 8.5, fill: C.ok, anchor: "end" });
-      }
     } else if (attnStep === 1) {
       txt(170, sy - 5, "logits", { size: 8.5, fill: C.warn, anchor: "end" });
+    }
+    if ((attnStep === 2 && clamp01((phase - 0.42) / 0.58) > 0) || attnStep >= 3) {
+      txt(170, wy + 8, "weights", { size: 8.5, fill: C.ok, anchor: "end" });
     }
 
     txt(590, 58, "O loop · one per Q", { size: 9, weight: 700, fill: C.dim });
@@ -780,7 +792,7 @@ const flash: SceneFactory = (host) => {
       art.appendChild(s("rect", { x: 590, y, width: 100, height: 30, rx: 6, fill: lit ? C.purple : C.panel2, "fill-opacity": lit ? (done ? 0.22 : 0.12 + 0.1 * phase) : 0.55, stroke: lit ? C.purple : C.line, "stroke-width": active ? 1.5 : 1 }));
       txt(640, y + 19, "O", { anchor: "middle", size: 11, weight: 700, fill: lit ? C.fg : C.dim, mono: true });
     });
-    txt(590, 260, "one O per Q", { size: 8.5, fill: C.dim });
+    txt(590, 272, "one O per Q", { size: 8.5, fill: C.dim });
 
     const stage = [
       "",
@@ -848,7 +860,7 @@ const flash: SceneFactory = (host) => {
     if (!attnPlaying) return;
     const dt = Math.min(0.05, (now - attnLast) / 1000);
     attnLast = now;
-    const duration = attnStep === 1 ? 0.9 : attnStep === 2 ? 0.85 : 1.05;
+    const duration = MOTION.seconds(attnStep === 1 ? 1.15 : attnStep === 2 ? 1.25 : 1.35);
     attnPhaseT += dt / duration;
 
     if (attnPhaseT >= 1) {
@@ -888,15 +900,17 @@ const flash: SceneFactory = (host) => {
 
   function stepAttn(): void {
     stopAttn();
-    if (attnStep === 1) {
-      attnStep = 2;
-    } else if (attnStep === 2) {
-      attnStep = 3;
-    } else {
-      activeQ = (activeQ + 1) % 4;
-      attnStep = 1;
+    if (attnPhaseT > 0) {
+      if (attnStep === 1) {
+        attnStep = 2;
+      } else if (attnStep === 2) {
+        attnStep = 3;
+      } else {
+        activeQ = (activeQ + 1) % 4;
+        attnStep = 1;
+      }
+      attnPhaseT = 0;
     }
-    attnPhaseT = 0;
     startAttn(true);
   }
 
@@ -927,8 +941,8 @@ const flash: SceneFactory = (host) => {
 
     const memBox = (x: number, y: number, w: number, h: number, title: string, sub: string, color: string, dim = false): void => {
       art.appendChild(s("rect", { x, y, width: w, height: h, rx: 7, fill: C.panel, "fill-opacity": dim ? 0.3 : 0.7, stroke: color, "stroke-opacity": dim ? 0.28 : 0.7 }));
-      txt(x + 12, y + 16, title, { size: 10, weight: 700, fill: dim ? C.dim : color });
-      txt(x + 12, y + h - 8, sub, { size: 8, fill: C.dim });
+      txt(x + 12, y + 15, title, { size: 10, weight: 700, fill: dim ? C.dim : color });
+      txt(x + 12, y + h - 7, sub, { size: 8, fill: C.dim });
     };
     const speedBar = (x: number, y: number, w: number, frac: number, color: string, label: string, value: string): void => {
       txt(x, y + 8, label, { size: 8.5, fill: C.dim });
@@ -952,36 +966,36 @@ const flash: SceneFactory = (host) => {
     txt(34, 118, "GPU", { size: 13, weight: 700, fill: gpuOn ? C.accent : C.dim });
     txt(335, 118, gpuOn ? "selected" : "dimmed", { size: 7.5, fill: gpuOn ? C.accent : C.dim, anchor: "end" });
     memBox(35, 128, 300, 42, "HBM3", "80 GB · 3.35 TB/s", C.accent, !gpuOn);
-    memBox(95, 188, 180, 32, "L2 cache", "50 MB · shared by SMs", C.teal, !gpuOn);
+    memBox(95, 184, 180, 38, "L2 cache", "50 MB · shared by SMs", C.teal, !gpuOn);
     art.appendChild(s("rect", { x: 35, y: 238, width: 300, height: 86, rx: 8, fill: C.panel, "fill-opacity": gpuOn ? 0.55 : 0.25, stroke: C.accent, "stroke-opacity": gpuOn ? 0.5 : 0.2 }));
     txt(47, 256, "SM · streaming multiprocessor", { size: 9, weight: 700, fill: C.dim });
-    txt(47, 274, "SMEM 228 KB · tensor cores", { size: 8.5, fill: C.fg, mono: true });
-    txt(47, 292, "explicit tiling", { size: 8.5, fill: C.fg });
-    txt(47, 308, "caches help; tiling decides", { size: 8.5, fill: C.warn });
-    arrow(art, 185, 170, 185, 188, C.dim, "arw-mem");
-    arrow(art, 185, 220, 185, 238, C.dim, "arw-mem");
-    arrow(art, 210, 238, 210, 220, C.dim, "arw-mem");
-    arrow(art, 210, 188, 210, 170, C.dim, "arw-mem");
-    txt(220, 182, "3.35 TB/s", { size: 8, fill: C.accent, mono: true });
-    txt(220, 232, "on-chip", { size: 8, fill: C.dim });
+    txt(47, 274, "SMEM 228 KB · tensor cores", { size: 8.5, fill: gpuOn ? C.fg : C.dim, mono: true });
+    txt(47, 292, "explicit tiling", { size: 8.5, fill: gpuOn ? C.fg : C.dim });
+    txt(47, 308, "caches help; tiling decides", { size: 8.5, fill: gpuOn ? C.warn : C.dim });
+    arrow(art, 185, 170, 185, 184, C.dim, "arw-mem");
+    arrow(art, 185, 222, 185, 238, C.dim, "arw-mem");
+    arrow(art, 210, 238, 210, 222, C.dim, "arw-mem");
+    arrow(art, 210, 184, 210, 170, C.dim, "arw-mem");
+    txt(220, 180, "3.35 TB/s", { size: 8, fill: gpuOn ? C.accent : C.dim, mono: true });
+    txt(220, 233, "on-chip", { size: 8, fill: C.dim });
 
     // TPU hierarchy.
     art.appendChild(s("rect", { x: 370, y: 100, width: 330, height: 240, rx: 10, fill: C.panel, "fill-opacity": tpuOn ? 0.4 : 0.18, stroke: C.purple, "stroke-opacity": tpuOn ? 0.55 : 0.2 }));
     txt(384, 118, "TPU", { size: 13, weight: 700, fill: tpuOn ? C.purple : C.dim });
     txt(685, 118, tpuOn ? "selected" : "dimmed", { size: 7.5, fill: tpuOn ? C.purple : C.dim, anchor: "end" });
     memBox(385, 128, 300, 42, "HBM", "95 GB · 2.76 TB/s", C.purple, !tpuOn);
-    memBox(445, 188, 180, 32, "CMEM", "compiler-managed SRAM", C.teal, !tpuOn);
+    memBox(445, 184, 180, 38, "CMEM", "compiler-managed SRAM", C.teal, !tpuOn);
     art.appendChild(s("rect", { x: 385, y: 238, width: 300, height: 86, rx: 8, fill: C.panel, "fill-opacity": tpuOn ? 0.55 : 0.25, stroke: C.purple, "stroke-opacity": tpuOn ? 0.5 : 0.2 }));
     txt(397, 256, "MXU + vector unit", { size: 9, weight: 700, fill: C.dim });
-    txt(397, 274, "systolic array · softmax", { size: 8.5, fill: C.purple, mono: true });
-    txt(397, 292, "compiler-scheduled DMA", { size: 8.5, fill: C.fg });
-    txt(397, 308, "block shapes, not caches", { size: 8.5, fill: C.warn });
-    arrow(art, 535, 170, 535, 188, C.dim, "arw-mem");
-    arrow(art, 535, 220, 535, 238, C.dim, "arw-mem");
-    arrow(art, 560, 238, 560, 220, C.dim, "arw-mem");
-    arrow(art, 560, 188, 560, 170, C.dim, "arw-mem");
-    txt(570, 182, "2.76 TB/s", { size: 8, fill: C.purple, mono: true });
-    txt(570, 232, "on-chip", { size: 8, fill: C.dim });
+    txt(397, 274, "systolic array · softmax", { size: 8.5, fill: tpuOn ? C.purple : C.dim, mono: true });
+    txt(397, 292, "compiler-scheduled DMA", { size: 8.5, fill: tpuOn ? C.fg : C.dim });
+    txt(397, 308, "block shapes, not caches", { size: 8.5, fill: tpuOn ? C.warn : C.dim });
+    arrow(art, 535, 170, 535, 184, C.dim, "arw-mem");
+    arrow(art, 535, 222, 535, 238, C.dim, "arw-mem");
+    arrow(art, 560, 238, 560, 222, C.dim, "arw-mem");
+    arrow(art, 560, 184, 560, 170, C.dim, "arw-mem");
+    txt(570, 180, "2.76 TB/s", { size: 8, fill: tpuOn ? C.purple : C.dim, mono: true });
+    txt(570, 233, "on-chip", { size: 8, fill: C.dim });
 
     // Bandwidth ladder: transfer bandwidth, not compute throughput.
     art.appendChild(s("rect", { x: 20, y: 352, width: 680, height: 94, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: C.teal, "stroke-opacity": 0.45 }));
@@ -992,7 +1006,7 @@ const flash: SceneFactory = (host) => {
       { label: "SMEM → RF", value: "~30 TB/s agg.", frac: 1, color: C.ok },
     ];
     bwRows.forEach((row, i) => {
-      const y = 386 + i * 18;
+      const y = 382 + i * 16;
       txt(34, y + 8, row.label, { size: 8, fill: C.dim });
       art.appendChild(s("rect", { x: 150, y, width: 290, height: 8, rx: 4, fill: C.panel2, stroke: C.line }));
       art.appendChild(s("rect", { x: 150, y, width: Math.max(2, 290 * row.frac), height: 8, rx: 4, fill: row.color, "fill-opacity": 0.85 }));
@@ -1006,8 +1020,8 @@ const flash: SceneFactory = (host) => {
     txt(34, 500, "CPU and accelerator share one address space; no explicit H2D/D2H copies", { size: 8.5, fill: C.fg });
     txt(34, 516, "still HBM-bound; coherence and capacity are the trade-offs", { size: 8.5, fill: C.warn });
 
-    svgBtn(art, 20, 548, 90, gpuOn ? "✓ GPU" : "GPU", () => { arch = "gpu"; renderSection(0); });
-    svgBtn(art, 118, 548, 90, tpuOn ? "✓ TPU" : "TPU", () => { arch = "tpu"; renderSection(0); });
+    svgBtn(art, 20, 548, 90, gpuOn ? "✓ GPU" : "GPU", () => { arch = "gpu"; renderSection(0); }, true, { pressed: gpuOn });
+    svgBtn(art, 118, 548, 90, tpuOn ? "✓ TPU" : "TPU", () => { arch = "tpu"; renderSection(0); }, true, { pressed: tpuOn });
     txt(220, 566, "toggle target: architectures and scheduling differ", { size: 8.5, fill: C.dim });
   }
 
@@ -1073,9 +1087,10 @@ const flash: SceneFactory = (host) => {
     const W = (ms: number): number => (ms / T.total) * (x1 - x0);
     const active = (i: number): boolean => naiveStep === i + 1;
     const done = (i: number): boolean => naiveStep > i + 1;
-    const band = (x: number, y: number, w: number, color: string, label: string, on: boolean, h = 18): void => {
+    const band = (x: number, y: number, w: number, color: string, label: string, on: boolean, h = 18, fontSize = 6.5): void => {
       art.appendChild(s("rect", { x, y, width: Math.max(2, w), height: h, rx: 3, fill: color, "fill-opacity": on ? 0.28 : 0.07, stroke: color, "stroke-opacity": on ? 0.95 : 0.22 }));
-      if (w > 36) txt(x + 5, y + h - 5, label, { size: 6.5, fill: on ? color : C.dim, mono: true });
+      const baseline = h <= 14 ? y + h - 3.5 : y + h / 2 + 2.5;
+      if (w > 36) txt(x + 5, baseline, label, { size: fontSize, fill: on ? color : C.dim, mono: true });
     };
 
     txt(20, 24, "naive attention · real trace", { size: 11, weight: 700, fill: C.fg });
@@ -1083,72 +1098,89 @@ const flash: SceneFactory = (host) => {
     txt(688, 24, "wall 61.3 ms · GPU active 55.4 ms", { size: 8, fill: C.dim, anchor: "end" });
     txt(688, 42, "peak 2.22 GB", { size: 8, fill: C.warn, anchor: "end" });
 
-    txt(20, 70, "CPU", { size: 8.5, weight: 700, fill: C.dim });
+    // Time-axis scale cues.
+    txt(x0, 56, "0 ms", { size: 7, fill: C.dim, mono: true });
+    txt(x1, 56, "61.3 ms", { size: 7, fill: C.dim, anchor: "end", mono: true });
+    art.appendChild(s("line", { x1: x0, y1: 60, x2: x1, y2: 60, stroke: C.line, "stroke-opacity": 0.7 }));
+    art.appendChild(s("line", { x1: x0, y1: 58, x2: x0, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
+    art.appendChild(s("line", { x1: x1, y1: 58, x2: x1, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
+
+    txt(20, 77, "CPU", { size: 8.5, weight: 700, fill: C.dim });
     T.steps.forEach((st, i) => {
       const on = active(i) || done(i);
-      band(X(st.cpu[0]), 56, W(st.cpu[1] - st.cpu[0]), C.dim, st.label, on, 14);
+      band(X(st.cpu[0]), 66, W(st.cpu[1] - st.cpu[0]), C.dim, st.label, on, 14, 7);
     });
-    art.appendChild(s("rect", { x: X(10.68), y: 74, width: W(61.27 - 10.68), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
-    txt(X(10.68) + 4, 90, "CPU waits on GPU", { size: 7, fill: C.dim });
+    art.appendChild(s("rect", { x: X(10.68), y: 83, width: W(61.27 - 10.68), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
+    txt(X(10.68) + 4, 98, "CPU waits on GPU", { size: 7, fill: C.dim });
 
-    txt(20, 116, "GPU stream", { size: 8.5, weight: 700, fill: C.dim });
+    txt(20, 121, "GPU stream", { size: 8.5, weight: 700, fill: C.dim });
     T.steps.forEach((st, i) => {
       const on = active(i) || done(i);
-      band(X(st.gpu[0]), 102, W(st.gpu[1] - st.gpu[0]), st.color, st.label + " " + (st.gpu[1] - st.gpu[0]).toFixed(1) + " ms", on);
+      band(X(st.gpu[0]), 108, W(st.gpu[1] - st.gpu[0]), st.color, st.label + " " + (st.gpu[1] - st.gpu[0]).toFixed(1) + " ms", on, 18, 6.5);
     });
-    txt(X(0) + 4, 134, "idle / launch", { size: 6.5, fill: C.bad });
+    txt(X(0) + 4, 137, "idle / launch", { size: 6.5, fill: C.bad });
 
-    txt(20, 160, "HBM traffic", { size: 8.5, weight: 700, fill: C.dim });
+    txt(20, 165, "HBM traffic", { size: 8.5, weight: 700, fill: C.dim });
     T.steps.forEach((st, i) => {
       const on = active(i) || done(i);
       const x = X(st.gpu[0]);
       const w = W(st.gpu[1] - st.gpu[0]);
-      band(x, 146, w, st.kind === "tensor" ? C.ok : C.warn, "read " + st.read, on, 10);
-      band(x, 158, w, C.bad, "write " + st.write, on, 10);
+      band(x, 148, w, st.kind === "tensor" ? C.ok : C.warn, "read " + st.read, on, 13, 7.5);
+      band(x, 164, w, C.bad, "write " + st.write, on, 13, 7.5);
     });
 
-    txt(20, 190, "compute active", { size: 8.5, weight: 700, fill: C.dim });
+    txt(20, 197, "compute active", { size: 8.5, weight: 700, fill: C.dim });
     T.steps.forEach((st, i) => {
       const on = active(i) || done(i);
-      band(X(st.gpu[0]), 176, W(st.gpu[1] - st.gpu[0]), st.kind === "tensor" ? C.ok : C.warn, st.kind, on, 10);
+      band(X(st.gpu[0]), 187, W(st.gpu[1] - st.gpu[0]), st.kind === "tensor" ? C.ok : C.warn, st.kind, on, 13, 7.5);
     });
 
     txt(20, 224, "HBM buffers", { size: 8.5, weight: 700, fill: C.dim });
     const alloc = (x: number, w: number, label: string, on: boolean, color: string, sub: string): void => {
-      art.appendChild(s("rect", { x, y: 234, width: w, height: 26, rx: 5, fill: on ? color : C.panel2, "fill-opacity": on ? 0.18 : 0.45, stroke: on ? color : C.line }));
-      txt(x + 6, 251, label, { size: 8.5, fill: on ? C.fg : C.dim, mono: true });
-      txt(x + w - 6, 251, sub, { size: 6.5, fill: on ? color : C.dim, anchor: "end", mono: true });
+      art.appendChild(s("rect", { x, y: 232, width: w, height: 26, rx: 5, fill: on ? color : C.panel2, "fill-opacity": on ? 0.18 : 0.45, stroke: on ? color : C.line }));
+      txt(x + 6, 249, label, { size: 8.5, fill: on ? C.fg : C.dim, mono: true });
+      txt(x + w - 6, 249, sub, { size: 6.5, fill: on ? color : C.dim, anchor: "end", mono: true });
     };
-    alloc(150, 42, "Q", true, C.accent, "16 MiB");
-    alloc(198, 42, "K", true, C.accent, "16 MiB");
-    alloc(246, 42, "V", true, C.accent, "16 MiB");
-    alloc(294, 88, "S", naiveStep >= 1, C.bad, "1 GiB");
-    alloc(388, 88, "P", naiveStep >= 3, C.purple, "1 GiB");
-    alloc(482, 44, "O", naiveStep >= 4, C.ok, "16 MiB");
-    txt(540, 251, naiveStep >= 3 ? "peak: S + P" : "S/P not yet live", { size: 7.5, fill: C.bad });
+    alloc(150, 58, "Q", true, C.accent, "16 MiB");
+    alloc(214, 58, "K", true, C.accent, "16 MiB");
+    alloc(278, 58, "V", true, C.accent, "16 MiB");
+    alloc(342, 82, "S", naiveStep >= 1, C.bad, "1 GiB");
+    alloc(430, 82, "P", naiveStep >= 3, C.purple, "1 GiB");
+    alloc(518, 58, "O", naiveStep >= 4, C.ok, "16 MiB");
+    txt(
+      586,
+      249,
+      naiveStep >= 3 ? "peak: S + P" : naiveStep >= 1 ? "S live (1 GiB)" : "Q/K/V only",
+      { size: 7.5, fill: naiveStep >= 3 ? C.bad : naiveStep >= 1 ? C.warn : C.dim },
+    );
 
     const cur = naiveStep > 0 ? T.steps[naiveStep - 1] : null;
-    art.appendChild(s("rect", { x: 20, y: 280, width: 680, height: 96, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: cur ? cur.color : C.line, "stroke-opacity": 0.55 }));
+    art.appendChild(s("rect", { x: 20, y: 276, width: 680, height: 96, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: cur ? cur.color : C.line, "stroke-opacity": 0.55 }));
     if (!cur) {
-      txt(34, 302, "baseline · Q/K/V resident in HBM", { size: 10, weight: 700, fill: C.accent });
-      txt(34, 320, "Press Play or Step to advance through the captured trace.", { size: 8.5, fill: C.fg });
-      txt(34, 338, "CPU launches; GPU work is serialized on one stream.", { size: 8.5, fill: C.dim });
+      txt(34, 298, "baseline · Q/K/V resident in HBM", { size: 10, weight: 700, fill: C.accent });
+      txt(34, 316, "Press Play or Step to advance through the captured trace.", { size: 8.5, fill: C.fg });
+      txt(34, 334, "CPU launches; GPU work is serialized on one stream.", { size: 8.5, fill: C.dim });
     } else {
-      txt(34, 302, cur.label + " · " + (cur.gpu[1] - cur.gpu[0]).toFixed(2) + " ms GPU", { size: 10.5, weight: 700, fill: cur.color });
-      txt(34, 320, "kernel: " + cur.kernel, { size: 8, fill: C.fg, mono: true });
-      txt(34, 338, "HBM: read " + cur.readBytes + " · write " + cur.writeBytes, { size: 8.5, fill: C.fg });
-      txt(34, 356, "buffers: " + (naiveStep >= 3 ? "S and P live" : naiveStep >= 1 ? "S live" : "Q/K/V live"), { size: 8.5, fill: C.warn });
+      txt(34, 298, cur.label + " · " + (cur.gpu[1] - cur.gpu[0]).toFixed(2) + " ms GPU", { size: 10.5, weight: 700, fill: cur.color });
+      txt(34, 316, "kernel: " + cur.kernel, { size: 8, fill: C.fg, mono: true });
+      txt(34, 334, "HBM: read " + cur.readBytes + " · write " + cur.writeBytes, { size: 8.5, fill: C.fg });
+      txt(
+        34,
+        352,
+        "buffers: " + (naiveStep >= 4 ? "S, P, and O live" : naiveStep >= 3 ? "S and P live" : naiveStep >= 1 ? "S live" : "Q/K/V live"),
+        { size: 8.5, fill: C.warn },
+      );
     }
-    txt(20, 398, "CPU enqueues all four kernels by 10.6 ms; the GPU spends 55.4 ms executing.", { size: 8, fill: C.dim });
+    txt(20, 396, "CPU enqueues all four kernels by 10.6 ms; the GPU spends 55.4 ms executing.", { size: 8, fill: C.dim });
     txt(20, 414, "HBM bytes are derived from tensor shapes; timing comes from the captured T4 profile.", { size: 8, fill: C.dim });
 
     const playhead = naiveStep > 0 ? X(T.steps[naiveStep - 1].gpu[1]) : X(0);
-    art.appendChild(s("line", { x1: playhead, y1: 50, x2: playhead, y2: 270, stroke: C.accent, "stroke-opacity": 0.7, "stroke-dasharray": "3 3" }));
+    art.appendChild(s("line", { x1: playhead, y1: 60, x2: playhead, y2: 260, stroke: C.accent, "stroke-opacity": 0.7, "stroke-dasharray": "3 3" }));
 
-    svgBtn(art, 20, 500, 100, naivePlaying ? "⏸ Pause" : "▶ Play", () => { toggleNaive(); });
-    svgBtn(art, 130, 500, 90, "▶ Step", () => { stepNaive(); });
-    svgBtn(art, 230, 500, 90, "↺ Reset", () => { resetNaive(); });
-    txt(340, 518, "step " + naiveStep + " / 4", { size: 9.5, fill: C.dim, mono: true });
+    svgBtn(art, 20, 446, 100, naivePlaying ? "⏸ Pause" : "▶ Play", () => { toggleNaive(); });
+    svgBtn(art, 130, 446, 90, "▶ Step", () => { stepNaive(); });
+    svgBtn(art, 230, 446, 90, "↺ Reset", () => { resetNaive(); });
+    txt(340, 463, "step " + naiveStep + " / 4", { size: 9.5, fill: C.dim, mono: true });
   }
 
   function drawFused(art: SVGGElement): void {
@@ -1157,9 +1189,10 @@ const flash: SceneFactory = (host) => {
     const x1 = 680;
     const X = (ms: number): number => x0 + (ms / total) * (x1 - x0);
     const W = (ms: number): number => (ms / total) * (x1 - x0);
-    const band = (x: number, y: number, w: number, color: string, label: string, h = 16): void => {
+    const band = (x: number, y: number, w: number, color: string, label: string, h = 16, fontSize = 7.5): void => {
       art.appendChild(s("rect", { x, y, width: w, height: h, rx: 3, fill: color, "fill-opacity": 0.24, stroke: color, "stroke-opacity": 0.85 }));
-      txt(x + 5, y + h - 5, label, { size: 6.5, fill: color, mono: true });
+      const baseline = h <= 14 ? y + h - 3.5 : y + h / 2 + 2.7;
+      txt(x + 5, baseline, label, { size: fontSize, fill: color, mono: true });
     };
 
     txt(20, 24, "fused attention · real trace", { size: 11, weight: 700, fill: C.fg });
@@ -1167,41 +1200,48 @@ const flash: SceneFactory = (host) => {
     txt(688, 24, "18.9 ms GPU · 64 MiB peak", { size: 8, fill: C.teal, anchor: "end" });
     txt(688, 42, "1 kernel · no S/P", { size: 8, fill: C.fg, anchor: "end" });
 
-    txt(20, 70, "CPU", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(0), 56, W(8.41), C.dim, "launch / setup", 14);
-    art.appendChild(s("rect", { x: X(8.52), y: 74, width: W(18.6), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
-    txt(X(8.52) + 4, 90, "CPU waits on GPU", { size: 7, fill: C.dim });
+    // Time-axis scale cues.
+    txt(x0, 56, "0 ms", { size: 7, fill: C.dim, mono: true });
+    txt(x1, 56, "27.1 ms", { size: 7, fill: C.dim, anchor: "end", mono: true });
+    art.appendChild(s("line", { x1: x0, y1: 60, x2: x1, y2: 60, stroke: C.line, "stroke-opacity": 0.7 }));
+    art.appendChild(s("line", { x1: x0, y1: 58, x2: x0, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
+    art.appendChild(s("line", { x1: x1, y1: 58, x2: x1, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
 
-    txt(20, 118, "GPU stream", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(8.21), 104, W(18.9), C.teal, "fused SDPA · 18.9 ms", 20);
-    txt(X(8.21) + 4, 138, "one kernel", { size: 6.5, fill: C.dim });
+    txt(20, 77, "CPU", { size: 8.5, weight: 700, fill: C.dim });
+    band(X(0), 66, W(8.41), C.dim, "launch / setup", 14, 7);
+    art.appendChild(s("rect", { x: X(8.52), y: 83, width: W(18.6), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
+    txt(X(8.52) + 4, 98, "CPU waits on GPU", { size: 7, fill: C.dim });
 
-    txt(20, 160, "HBM traffic", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(8.21), 146, W(18.9), C.accent, "read Q/K/V · 48 MiB", 10);
-    band(X(8.21), 158, W(18.9), C.bad, "write O · 16 MiB", 10);
+    txt(20, 121, "GPU stream", { size: 8.5, weight: 700, fill: C.dim });
+    band(X(8.21), 108, W(18.9), C.teal, "fused SDPA · 18.9 ms", 20, 7.5);
+    txt(X(8.21) + 4, 139, "one kernel", { size: 6.5, fill: C.dim });
 
-    txt(20, 190, "compute active", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(8.21), 176, W(18.9), C.teal, "1 fused kernel", 10);
+    txt(20, 165, "HBM traffic", { size: 8.5, weight: 700, fill: C.dim });
+    band(X(8.21), 149, W(18.9), C.accent, "read Q/K/V · 48 MiB", 13, 7.5);
+    band(X(8.21), 165, W(18.9), C.bad, "write O · 16 MiB", 13, 7.5);
 
-    txt(20, 218, "HBM buffers", { size: 8.5, weight: 700, fill: C.dim });
+    txt(20, 198, "compute active", { size: 8.5, weight: 700, fill: C.dim });
+    band(X(8.21), 188, W(18.9), C.teal, "1 fused kernel", 13, 7.5);
+
+    txt(20, 224, "HBM buffers", { size: 8.5, weight: 700, fill: C.dim });
     const buf = (x: number, w: number, label: string, sub: string, color: string, dashed = false): void => {
-      art.appendChild(s("rect", { x, y: 228, width: w, height: 26, rx: 5, fill: dashed ? "none" : color, "fill-opacity": 0.16, stroke: color, "stroke-opacity": 0.7, "stroke-dasharray": dashed ? "4 3" : "0" }));
-      txt(x + 6, 245, label, { size: 8.5, fill: dashed ? C.dim : C.fg, mono: true });
-      txt(x + w - 6, 245, sub, { size: 6.5, fill: color, anchor: "end", mono: true });
+      art.appendChild(s("rect", { x, y: 232, width: w, height: 26, rx: 5, fill: dashed ? "none" : color, "fill-opacity": 0.16, stroke: color, "stroke-opacity": 0.7, "stroke-dasharray": dashed ? "4 3" : "0" }));
+      txt(x + 6, 249, label, { size: 8.5, fill: dashed ? C.dim : C.fg, mono: true });
+      txt(x + w - 6, 249, sub, { size: 6.5, fill: color, anchor: "end", mono: true });
     };
-    buf(150, 42, "Q", "16 MiB", C.accent);
-    buf(198, 42, "K", "16 MiB", C.accent);
-    buf(246, 42, "V", "16 MiB", C.accent);
-    buf(294, 110, "S / P", "not materialized", C.bad, true);
-    buf(410, 44, "O", "16 MiB", C.ok);
+    buf(150, 58, "Q", "16 MiB", C.accent);
+    buf(214, 58, "K", "16 MiB", C.accent);
+    buf(278, 58, "V", "16 MiB", C.accent);
+    buf(342, 118, "S / P", "not materialized", C.bad, true);
+    buf(466, 58, "O", "16 MiB", C.ok);
 
-    art.appendChild(s("rect", { x: 20, y: 274, width: 680, height: 112, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: C.teal, "stroke-opacity": 0.5 }));
-    txt(34, 296, "what the fused kernel buys", { size: 10.5, weight: 700, fill: C.teal });
-    txt(34, 314, "naive: 55.4 ms GPU · 2.22 GB peak · ~6.1 GiB HBM traffic", { size: 8.5, fill: C.dim });
-    txt(34, 332, "fused: 18.9 ms GPU · 64 MiB peak · ~64 MiB HBM traffic", { size: 8.5, fill: C.fg });
-    txt(34, 350, "2.9× less GPU time · 34× lower peak · ~97× less traffic", { size: 9, weight: 700, fill: C.ok });
-    txt(34, 368, "PyTorch efficient attention on SM75 — not FlashAttention; true FA needs SM80+.", { size: 8, fill: C.warn });
-    txt(20, 412, "The full N×N scores and probabilities never exist; the kernel keeps tiles on chip.", { size: 8, fill: C.dim });
+    art.appendChild(s("rect", { x: 20, y: 276, width: 680, height: 112, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: C.teal, "stroke-opacity": 0.5 }));
+    txt(34, 298, "what the fused kernel buys", { size: 10.5, weight: 700, fill: C.teal });
+    txt(34, 316, "naive: 55.4 ms GPU · 2.22 GB peak · ~6.1 GiB HBM traffic", { size: 8.5, fill: C.dim });
+    txt(34, 334, "fused: 18.9 ms GPU · 64 MiB peak · ~64 MiB HBM traffic", { size: 8.5, fill: C.fg });
+    txt(34, 352, "2.9× less GPU time · 34× lower peak · ~97× less traffic", { size: 9, weight: 700, fill: C.ok });
+    txt(34, 370, "PyTorch efficient attention on SM75 — not FlashAttention; true FA needs SM80+.", { size: 8, fill: C.warn });
+    txt(20, 414, "The full N×N scores and probabilities never exist; the kernel keeps tiles on chip.", { size: 8, fill: C.dim });
   }
 
   function tileStats(kMax: number): { m: number; l: number; o: number } {
@@ -1293,7 +1333,7 @@ const flash: SceneFactory = (host) => {
       } else {
         tileQ = 0;
         tileDone.fill(false);
-        tileStep = 0;
+        tileStep = 1;
       }
     } else if (tileStep === 0) {
       tileStep = 1;
@@ -1394,59 +1434,64 @@ const flash: SceneFactory = (host) => {
     }
 
     // Persistent per-Q state: m, ℓ and p are the only values carried between tiles.
-    art.appendChild(s("rect", { x: 20, y: 282, width: 330, height: 108, rx: 8, fill: C.panel, "fill-opacity": 0.5, stroke: C.line }));
-    txt(34, 300, "state for Q" + q, { size: 8.5, weight: 700, fill: C.dim });
+    art.appendChild(s("rect", { x: 20, y: 278, width: 316, height: 136, rx: 8, fill: C.panel, "fill-opacity": 0.5, stroke: C.line }));
+    txt(34, 295, "state for Q" + q, { size: 8.5, weight: 700, fill: C.dim });
 
-    txt(34, 325, "m", { size: 8.5, fill: C.accent, mono: true });
-    txt(50, 325, "running max", { size: 7.5, fill: C.dim });
-    art.appendChild(s("rect", { x: 96, y: 316, width: 210, height: 8, rx: 4, fill: C.panel2, stroke: C.line }));
-    const mPos = 96 + 210 * (hi === lo ? 1 : (mDisp - lo) / (hi - lo));
-    art.appendChild(s("circle", { cx: mPos, cy: 320, r: 4, fill: C.accent }));
     const newDim = stateT > 0.02;
-    txt(236, 328, old.m.toFixed(2), { anchor: "end", size: 7.5, fill: C.dim, mono: true });
-    txt(244, 328, "→", { anchor: "middle", size: 7.5, fill: C.dim });
-    txt(332, 328, cur.m.toFixed(2), { anchor: "end", size: 8, fill: newDim ? C.accent : C.dim, mono: true });
 
-    txt(34, 353, "ℓ", { size: 8.5, fill: C.teal, mono: true });
-    txt(50, 353, "running denominator", { size: 7.5, fill: C.dim });
-    art.appendChild(s("rect", { x: 96, y: 344, width: 210, height: 8, rx: 4, fill: C.panel2, stroke: C.line }));
-    art.appendChild(s("rect", { x: 96, y: 344, width: Math.max(2, 210 * (lDisp / Math.max(old.l, cur.l))), height: 8, rx: 4, fill: C.teal, "fill-opacity": 0.85 }));
-    txt(236, 356, old.l.toFixed(2), { anchor: "end", size: 7.5, fill: C.dim, mono: true });
-    txt(244, 356, "→", { anchor: "middle", size: 7.5, fill: C.dim });
-    txt(332, 356, cur.l.toFixed(2), { anchor: "end", size: 8, fill: newDim ? C.teal : C.dim, mono: true });
+    // m row
+    txt(34, 315, "m", { size: 8.5, fill: C.accent, mono: true });
+    txt(48, 315, "running max", { size: 7.5, fill: C.dim });
+    txt(274, 315, old.m.toFixed(2), { anchor: "end", size: 7.5, fill: C.dim, mono: true });
+    txt(282, 315, "→", { anchor: "middle", size: 7.5, fill: C.dim });
+    txt(324, 315, cur.m.toFixed(2), { anchor: "end", size: 8, fill: newDim ? C.accent : C.dim, mono: true });
+    art.appendChild(s("rect", { x: 34, y: 321, width: 290, height: 7, rx: 3.5, fill: C.panel2, stroke: C.line }));
+    const mPos = 34 + 290 * (hi === lo ? 1 : (mDisp - lo) / (hi - lo));
+    art.appendChild(s("circle", { cx: mPos, cy: 324.5, r: 4, fill: C.accent }));
 
-    txt(34, 381, "p", { size: 8.5, fill: C.ok, mono: true });
-    txt(50, 381, "new weight", { size: 7.5, fill: C.dim });
-    art.appendChild(s("rect", { x: 96, y: 372, width: 210, height: 8, rx: 4, fill: C.panel2, stroke: C.line }));
-    art.appendChild(s("rect", { x: 96, y: 372, width: Math.max(2, 210 * pNew * pT), height: 8, rx: 4, fill: C.ok, "fill-opacity": 0.85 }));
-    txt(332, 384, pT > 0.05 ? pNew.toFixed(2) : "—", { anchor: "end", size: 8, fill: C.ok, mono: true });
+    // ℓ row
+    txt(34, 349, "ℓ", { size: 8.5, fill: C.teal, mono: true });
+    txt(48, 349, "running denominator", { size: 7.5, fill: C.dim });
+    txt(274, 349, old.l.toFixed(2), { anchor: "end", size: 7.5, fill: C.dim, mono: true });
+    txt(282, 349, "→", { anchor: "middle", size: 7.5, fill: C.dim });
+    txt(324, 349, cur.l.toFixed(2), { anchor: "end", size: 8, fill: newDim ? C.teal : C.dim, mono: true });
+    art.appendChild(s("rect", { x: 34, y: 355, width: 290, height: 7, rx: 3.5, fill: C.panel2, stroke: C.line }));
+    const lFillW = Math.max(2, 290 * (lDisp / Math.max(old.l, cur.l)));
+    const lEnd = 34 + lFillW;
+    art.appendChild(s("rect", { x: 34, y: 355, width: lFillW, height: 7, rx: 3.5, fill: C.teal, "fill-opacity": 0.85 }));
+
+    // p row
+    txt(34, 383, "p", { size: 8.5, fill: C.ok, mono: true });
+    txt(48, 383, "new weight", { size: 7.5, fill: C.dim });
+    txt(324, 383, pT > 0.05 ? pNew.toFixed(2) : "—", { anchor: "end", size: 8, fill: C.ok, mono: true });
+    art.appendChild(s("rect", { x: 34, y: 389, width: 250, height: 7, rx: 3.5, fill: C.panel2, stroke: C.line }));
+    art.appendChild(s("rect", { x: 34, y: 389, width: Math.max(2, 250 * pNew * pT), height: 7, rx: 3.5, fill: C.ok, "fill-opacity": 0.85 }));
 
     // Step 2 · the logit enters the state; m and ℓ update; p appears.
     if (tileStep === 2) {
-      const lx = 395 + (300 - 395) * ease;
-      const ly = 150 + (306 - 150) * ease;
-      chip(lx, ly, "s", C.warn, 1 - 0.75 * ease, 40);
+      const lx = 395 + (296 - 395) * ease;
+      const ly = 150 + (296 - 150) * ease;
+      chip(lx, ly, "s", C.warn, 1 - ease, 40);
       // s feeds the two running values: a dot travels down each row as it updates.
       const flow = seg(0.4, 0.95);
       if (flow > 0 && flow < 1) {
-        const lEnd = 96 + 210 * (lDisp / Math.max(old.l, cur.l));
-        art.appendChild(s("circle", { cx: 300 + (mPos - 300) * flow, cy: 306 + (320 - 306) * flow, r: 3.5, fill: C.accent, "fill-opacity": 0.9 }));
-        art.appendChild(s("circle", { cx: 300 + (lEnd - 300) * flow, cy: 306 + (348 - 306) * flow, r: 3.5, fill: C.teal, "fill-opacity": 0.9 }));
+        art.appendChild(s("circle", { cx: 296 + (mPos - 296) * flow, cy: 296 + (324.5 - 296) * flow, r: 3.5, fill: C.accent, "fill-opacity": 0.9 }));
+        art.appendChild(s("circle", { cx: 296 + (lEnd - 296) * flow, cy: 296 + (358.5 - 296) * flow, r: 3.5, fill: C.teal, "fill-opacity": 0.9 }));
       }
       const pulse = 1 - Math.abs(0.5 - Math.min(1, ph)) * 2;
       if (ph < 1) {
-        art.appendChild(s("circle", { cx: mPos, cy: 320, r: 3 + 4 * pulse, fill: "none", stroke: C.accent, "stroke-opacity": 0.35 + 0.3 * pulse }));
-        art.appendChild(s("circle", { cx: 332, cy: 356, r: 3 + 4 * pulse, fill: "none", stroke: C.teal, "stroke-opacity": 0.35 + 0.3 * pulse }));
+        art.appendChild(s("circle", { cx: mPos, cy: 324.5, r: 3 + 4 * pulse, fill: "none", stroke: C.accent, "stroke-opacity": 0.35 + 0.3 * pulse }));
+        art.appendChild(s("circle", { cx: lEnd, cy: 358.5, r: 3 + 4 * pulse, fill: "none", stroke: C.teal, "stroke-opacity": 0.35 + 0.3 * pulse }));
       }
-      if (ph > 0.5) chip(320, 381, "p", C.ok, Math.min(1, (ph - 0.5) / 0.25), 24, 18);
+      if (ph > 0.5) chip(310, 393, "p", C.ok, Math.min(1, (ph - 0.5) / 0.25), 24, 16);
     }
 
     // Step 3 · p, ℓ and the new V all flow into the O for this Q.
     // p·V is the new numerator; ℓ is the denominator that normalizes the accumulated O.
     if (tileStep === 3) {
       const target = { x: 640, y: qy + 15 };
-      const p0 = { x: 340, y: 381 };
-      const l0 = { x: 340, y: 353 };
+      const p0 = { x: 336, y: 393 };
+      const l0 = { x: 336, y: 358 };
       const v0 = { x: 395, y: 397 };
       const pT3 = seg(0.02, 0.62);
       const vT3 = seg(0.10, 0.70);
@@ -1495,7 +1540,7 @@ const flash: SceneFactory = (host) => {
 
     if (active(3)) art.appendChild(s("rect", { x: 362, y: 540, width: 334, height: 26, rx: 5, fill: C.accent, "fill-opacity": 0.08 }));
     txt(370, 558, "3", { size: 8, fill: active(3) ? C.accent : C.dim, mono: true });
-    txt(386, 558, "Oₙ = (exp(mₒ − mₙ) · Oₒ + p · Vₙ) / ℓₙ", { size: 8.8, fill: active(3) ? C.fg : C.dim, mono: true });
+    txt(386, 558, "Oₙ = (ℓₒ · exp(mₒ − mₙ) · Oₒ + p · Vₙ) / ℓₙ", { size: 8.4, fill: active(3) ? C.fg : C.dim, mono: true });
     txt(370, 578, "p is unnormalized; the division by ℓ is the last operation.", { size: 7.5, fill: C.dim });
 
     const stage = [

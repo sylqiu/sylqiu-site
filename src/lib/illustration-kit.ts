@@ -158,11 +158,28 @@ export const MOTION = {
 
 type ButtonNode = { g: SVGGElement; rect: SVGRectElement; label: SVGTextElement };
 
+export interface SvgButtonOpts {
+  /** Keep visible but greyed out and non-interactive (unlike on=false which hides). */
+  disabled?: boolean;
+  /** Toggle state for mode buttons; sets aria-pressed and selected/unselected styling. */
+  pressed?: boolean;
+}
+
 export interface SvgControls {
   /** Reset the per-frame action table; call before drawing a frame. */
   beginFrame(): void;
   /** Draw or update a persistent button. Position is the stable identity. */
-  button(x: number, y: number, w: number, label: string, onClick: () => void, on?: boolean): void;
+  button(
+    x: number,
+    y: number,
+    w: number,
+    label: string,
+    onClick: () => void,
+    on?: boolean,
+    opts?: SvgButtonOpts,
+  ): void;
+  /** Hide any previously created buttons that were not drawn in this frame. */
+  endFrame(): void;
 }
 
 /**
@@ -177,6 +194,7 @@ export function attachSvgControls(svg: SVGSVGElement, art: SVGGElement): SvgCont
   const layer = s("g", { class: "ill-controls" });
   svg.appendChild(layer);
   const nodes = new Map<string, ButtonNode>();
+  const drawn = new Set<string>();
   let actions = new Map<string, () => void>();
   let lastPointer = 0;
 
@@ -206,9 +224,11 @@ export function attachSvgControls(svg: SVGSVGElement, art: SVGGElement): SvgCont
   return {
     beginFrame(): void {
       actions = new Map();
+      drawn.clear();
     },
-    button(x, y, w, label, onClick, on = true): void {
+    button(x, y, w, label, onClick, on = true, opts = {}): void {
       const key = x + "," + y + "," + w;
+      drawn.add(key);
       let node = nodes.get(key);
       if (!node) {
         const g = s("g", { class: "ill-svg-btn" });
@@ -226,18 +246,67 @@ export function attachSvgControls(svg: SVGSVGElement, art: SVGGElement): SvgCont
         node = { g, rect, label: text };
         nodes.set(key, node);
       }
-      const color = on ? C.accent : C.dim;
-      node.rect.setAttribute("fill", color);
-      node.rect.setAttribute("fill-opacity", String(on ? 0.12 : 0.06));
-      node.rect.setAttribute("stroke", color);
+      const disabled = Boolean(opts.disabled);
+      const interactive = on && !disabled;
+
+      let stroke: string;
+      let fill: string;
+      let fillOpacity: number;
+      let strokeWidth: number;
+      let labelFill: string;
+
+      if (!interactive) {
+        stroke = C.dim;
+        fill = C.dim;
+        fillOpacity = 0.06;
+        strokeWidth = 1;
+        labelFill = C.dim;
+      } else if (opts.pressed === true) {
+        stroke = C.accent;
+        fill = C.accent;
+        fillOpacity = 0.24;
+        strokeWidth = 1.6;
+        labelFill = C.fg;
+      } else if (opts.pressed === false) {
+        stroke = C.line;
+        fill = C.panel2;
+        fillOpacity = 0.55;
+        strokeWidth = 1;
+        labelFill = C.dim;
+      } else {
+        stroke = C.accent;
+        fill = C.accent;
+        fillOpacity = 0.12;
+        strokeWidth = 1;
+        labelFill = C.accent;
+      }
+
+      node.rect.setAttribute("fill", fill);
+      node.rect.setAttribute("fill-opacity", String(fillOpacity));
+      node.rect.setAttribute("stroke", stroke);
+      node.rect.setAttribute("stroke-width", String(strokeWidth));
       node.label.textContent = label;
-      node.label.setAttribute("fill", color);
+      node.label.setAttribute("fill", labelFill);
       node.g.setAttribute("data-btn", key);
-      node.g.setAttribute("cursor", on ? "pointer" : "default");
+      node.g.setAttribute("cursor", interactive ? "pointer" : "default");
       node.g.setAttribute("role", "button");
-      node.g.setAttribute("tabindex", "0");
+      node.g.setAttribute("tabindex", interactive ? "0" : "-1");
+      node.g.setAttribute("aria-disabled", interactive ? "false" : "true");
+      if (opts.pressed !== undefined) {
+        node.g.setAttribute("aria-pressed", String(opts.pressed));
+      } else {
+        node.g.removeAttribute("aria-pressed");
+      }
       node.g.style.display = on ? "" : "none";
-      if (on) actions.set(key, onClick);
+      if (interactive) actions.set(key, onClick);
+    },
+    endFrame(): void {
+      for (const [key, node] of nodes) {
+        if (!drawn.has(key)) {
+          node.g.style.display = "none";
+          node.g.setAttribute("tabindex", "-1");
+        }
+      }
     },
   };
 }

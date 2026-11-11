@@ -40,18 +40,6 @@ export const site = {
   blogArchive: 'https://sylqiu.blogspot.com/',
 };
 
-/**
- * The umbrella name for the interactive courses section. Deliberately not tied
- * to one subject, so new topics can join without a rename.
- */
-export const exploreFlow = {
-  name: 'ExploreFlow',
-  tagline: 'Interactive courses — visual, explorable, and steppable line by line.',
-  blurb:
-    'Each course pairs prose with live demos you can drag and step through, ' +
-    'narrated beat by beat. No video: everything runs in the page.',
-};
-
 /** One employer, with any number of roles held there. */
 export interface CvOrg {
   org: string;
@@ -279,7 +267,7 @@ export const illustrations: Illustration[] = [
     category: 'Distributed systems',
     title: 'Postmarked',
     blurb:
-      'A postal game of delivery, proof, and shared state. Two acts, twenty worlds.',
+      'A postal game of delivery, proof, and shared state. One trail, nine stops.',
     scene: 'postmarked',
   },
   {
@@ -291,4 +279,3 @@ export const illustrations: Illustration[] = [
     scene: 'kv-cache',
   },
 ];
-

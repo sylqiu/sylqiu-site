@@ -239,7 +239,7 @@ function ruleCost(group: string, id: string): number {
   return r ? r.cost : 0;
 }
 
-export function createDay(opts: { scenario?: number; rules?: Partial<Rules>; plan?: Plan } = {}) {
+export function createDay(opts: { scenario?: number; rules?: Partial<Rules>; plan?: Plan; people?: number } = {}) {
   const scenario = SCENARIOS[opts.scenario ?? 0];
   const rules: Rules = {
     numbering: 'none',
@@ -255,11 +255,18 @@ export function createDay(opts: { scenario?: number; rules?: Partial<Rules>; pla
   const lostReceipts = plan ? plan.lostReceipts : scenario.lostReceipts;
   const stormDelay = plan?.delay ?? 0;
 
-  const letters: Letter[] = [
-    { id: 'L1', seq: 1, from: 'A', to: 'B', label: 'Alice → Bob' },
-    { id: 'L2', seq: 2, from: 'B', to: 'C', label: 'Bob → Carol' },
-    { id: 'L3', seq: 3, from: 'C', to: 'A', label: 'Carol → Alice' },
-  ].map((l) => ({
+  const people = Math.max(2, Math.min(3, opts.people ?? 3));
+  const base = people === 2
+    ? [
+        { id: 'L1', seq: 1, from: 'A', to: 'B', label: 'Alice → Bob' },
+        { id: 'L2', seq: 2, from: 'B', to: 'A', label: 'Bob → Alice' },
+      ]
+    : [
+        { id: 'L1', seq: 1, from: 'A', to: 'B', label: 'Alice → Bob' },
+        { id: 'L2', seq: 2, from: 'B', to: 'C', label: 'Bob → Carol' },
+        { id: 'L3', seq: 3, from: 'C', to: 'A', label: 'Carol → Alice' },
+      ];
+  const letters: Letter[] = base.map((l) => ({
     ...l,
     number:
       rules.numbering === 'serial'
@@ -274,7 +281,7 @@ export function createDay(opts: { scenario?: number; rules?: Partial<Rules>; pla
   }));
 
   const attempts: Attempt[] = [];
-  const deliveries: { letterId: string; number: string | null; at: number; attempt: string }[] = [];
+  const deliveries: { letterId: string; number: string | null; at: number; attempt: string; duplicate: boolean }[] = [];
   const events: DayEvent[] = [];
   const ledger = new Set<string>();
   let now = 0;
@@ -329,8 +336,12 @@ export function createDay(opts: { scenario?: number; rules?: Partial<Rules>; pla
     a.status = 'delivered';
     a.delivered = true;
     a.endedAt = now;
-    deliveries.push({ letterId: a.letterId, number: a.number, at: now, attempt: a.id });
-    log('delivered', `${letter.to === 'A' ? 'Alice' : letter.to === 'B' ? 'Bob' : 'Carol'} received ${a.number || 'a letter'}`, {
+    const prior = deliveries.filter((d) => d.letterId === a.letterId).length;
+    const toName = letter.to === 'A' ? 'Alice' : letter.to === 'B' ? 'Bob' : 'Carol';
+    deliveries.push({ letterId: a.letterId, number: a.number, at: now, attempt: a.id, duplicate: prior > 0 });
+    log(prior > 0 ? 'duplicate' : 'delivered', prior > 0
+      ? `${toName} received ${a.number || 'a letter'} again — duplicate copy`
+      : `${toName} received ${a.number || 'a letter'}`, {
       letter: a.letterId,
       attempt: a.id,
     });

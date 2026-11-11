@@ -83,6 +83,10 @@ for (const dir of courseDirs) {
   }
 
   const ids = new Set(manifest.modules.flatMap((m) => m.lessons));
+  manifest.lessonTitles = {};
+  for (const [id, lesson] of written) {
+    if (lesson.courseId === manifest.id) manifest.lessonTitles[id] = lesson.title;
+  }
   for (const [id, lesson] of written) {
     if (lesson.courseId === manifest.id && !ids.has(id)) {
       console.log(`  warn   lesson "${id}" is published but absent from ${manifest.id}/course.yaml`);

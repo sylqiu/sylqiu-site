@@ -55,4 +55,6 @@ export interface CourseManifest {
   title: string;
   subtitle?: string;
   modules: ModuleDef[];
+  /** Lesson id -> title, filled by the build so the course page reads as a syllabus. */
+  lessonTitles?: Record<string, string>;
 }

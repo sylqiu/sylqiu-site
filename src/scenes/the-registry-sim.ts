@@ -1,5 +1,5 @@
 /**
- * Act II — The Registry.
+ * The Registry — shared-state campaign stops.
  *
  * One currency: damage. Three records with different stakes. Each record has
  * its own quorum and conflict policy. Ten seeded worlds; the same world runs
@@ -61,7 +61,7 @@ const DIST = { A: 0, B: 6, C: 2 } as const;
 const OFFICES = ['A', 'B', 'C'] as const;
 
 export const REFUSED = 1.8;
-export const CLERK = 3.9;
+export const CLERK = 6.4;
 export const LATENCY = 0.3;
 
 function component(origin: string, cut: World['cut']): string[] {

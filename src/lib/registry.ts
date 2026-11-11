@@ -21,7 +21,7 @@ export interface SceneHost {
   destroy(): void;
 }
 
-export type SceneFactory = (el: HTMLElement, opts: { beats: string[] }) => SceneHost;
+export type SceneFactory = (el: HTMLElement, opts: { beats: string[]; campaign?: unknown }) => SceneHost;
 
 const registry: Record<string, () => Promise<{ default: SceneFactory }>> = {
   'hybrid-chain': () => import('../scenes/hybrid-chain.ts'),

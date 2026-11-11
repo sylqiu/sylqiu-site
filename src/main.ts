@@ -6,26 +6,18 @@
  *
  *   #/                    minimal landing  (random greeting)
  *   #/research            publications
- *   #/courses             ExploreFlow course index
- *   #/courses/:id         one course's outline
- *   #/lesson/:id          lesson player (boxes, scenes, beats, checks)
  *   #/blog                post index (migrated blogspot archive)
  *   #/blog/:id            single post
  */
 import 'katex/dist/katex.min.css';
 import './styles/site.css';
 import { mountScene, type SceneHost } from './lib/registry.ts';
-import { Narration } from './lib/narration.ts';
-import { publications, site, exploreFlow, authorsHtml, cv, blogCategories, illustrations } from './lib/site.ts';
-import type { Block, CourseManifest, Lesson } from './lib/types.ts';
+import { publications, site, authorsHtml, cv, blogCategories, illustrations } from './lib/site.ts';
 
 const app = document.getElementById('app')!;
 const topnav = document.getElementById('topnav')!;
 
-let courses: CourseManifest[] = [];
-const lessonCache = new Map<string, Lesson>();
 const postCache = new Map<string, BlogPost>();
-const progress = new Set<string>(JSON.parse(localStorage.getItem('exploreflow:progress') || '[]'));
 
 interface BlogIndexEntry {
   id: string;
@@ -47,10 +39,6 @@ const esc = (s: string) =>
 
 const slugify = (s: string) =>
   s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-
-function saveProgress() {
-  localStorage.setItem('exploreflow:progress', JSON.stringify([...progress]));
-}
 
 async function fetchJson<T>(path: string): Promise<T | null> {
   const res = await fetch(path);
@@ -414,45 +402,6 @@ function viewCv() {
 
 /* -------------------------------- research -------------------------------- */
 
-/* ------------------------------ exploreflow ------------------------------- */
-
-function viewExploreFlow() {
-  const cards = [
-    {
-      href: '#/research',
-      title: 'Research',
-      blurb: `${publications.length} publications — graphics, vision, geometry.`,
-    },
-    {
-      href: '#/blog',
-      title: 'Writing',
-      blurb: 'Notes on analysis, geometry, and numerical methods.',
-    },
-    {
-      href: '#/courses',
-      title: 'Courses',
-      blurb: courses.length
-        ? `${courses.length} interactive course${courses.length === 1 ? '' : 's'} with live demos and narration.`
-        : 'Interactive courses with live demos and narration.',
-    },
-  ]
-    .map(
-      (c) => `<a class="door" href="${c.href}">
-        <span class="door-title">${esc(c.title)}</span>
-        <span class="door-blurb">${esc(c.blurb)}</span>
-      </a>`,
-    )
-    .join('');
-
-  app.innerHTML = `<article class="page">
-    <header>
-      <h1>${esc(exploreFlow.name)}</h1>
-      <p class="reading">${esc(exploreFlow.tagline)}</p>
-    </header>
-    <div class="doors">${cards}</div>
-  </article>`;
-}
-
 function viewResearch() {
   const pubs = publications
     .map((p) => {
@@ -486,78 +435,11 @@ function viewResearch() {
 
   app.innerHTML = `<article class="page">
     <header>
-      <a class="back" href="#/exploreflow">← ExploreFlow</a>
       <h1>Research</h1>
       <p class="reading">Selected publications. Full list on
       <a href="https://scholar.google.com.hk/citations?user=ZYVfX7UAAAAJ&hl" target="_blank" rel="noopener">Google Scholar</a>.</p>
     </header>
     <div class="pubs">${pubs}</div>
-  </article>`;
-}
-
-/* --------------------------------- courses -------------------------------- */
-
-function viewCourses() {
-  if (!courses.length) {
-    app.innerHTML = `<article class="page"><header>
-      <a class="back" href="#/exploreflow">← ExploreFlow</a>
-      <h1>Courses</h1></header>
-      <p class="dim">No courses built yet.</p></article>`;
-    return;
-  }
-  const cards = courses
-    .map((c) => {
-      const lessonCount = c.modules.reduce((n, m) => n + m.lessons.length, 0);
-      const done = c.modules.flatMap((m) => m.lessons).filter((id) => progress.has(id)).length;
-      return `<a class="course-card" href="#/courses/${esc(c.id)}">
-        <span class="course-title">${esc(c.title)}</span>
-        ${c.subtitle ? `<span class="course-sub">${esc(c.subtitle)}</span>` : ''}
-        <span class="course-meta">${lessonCount} lesson${lessonCount === 1 ? '' : 's'}${
-          done ? ` · ${done} done` : ''
-        }</span>
-        <span class="door-arrow">→</span>
-      </a>`;
-    })
-    .join('');
-  app.innerHTML = `<article class="page">
-    <header>
-      <a class="back" href="#/exploreflow">← ExploreFlow</a>
-      <h1>Courses</h1>
-      <p class="reading">${esc(exploreFlow.blurb)}</p>
-    </header>
-    <div class="courses">${cards}</div>
-  </article>`;
-}
-
-function viewCourse(id: string) {
-  const course = courses.find((c) => c.id === id);
-  if (!course) {
-    app.innerHTML = `<article class="page"><header><h1>Not found</h1></header>
-      <p>No course <code>${esc(id)}</code>. <a href="#/courses">All courses</a></p></article>`;
-    return;
-  }
-  const modules = course.modules
-    .map(
-      (m) => `<section class="mod">
-        <h2>${esc(m.title)}</h2>
-        ${m.lessons.length
-          ? `<ul>${m.lessons
-              .map(
-                (lid) =>
-                  `<li><a href="#/lesson/${esc(lid)}">${esc(lid)}</a>${
-                    progress.has(lid) ? ' <span class="done">✓</span>' : ''
-                  }</li>`,
-              )
-              .join('')}</ul>`
-          : '<p class="dim">Not written yet.</p>'}
-      </section>`,
-    )
-    .join('');
-  app.innerHTML = `<article class="page">
-    <a class="back" href="#/courses">← ${esc(exploreFlow.name)}</a>
-    <header><h1>${esc(course.title)}</h1></header>
-    ${course.subtitle ? `<p class="sub">${esc(course.subtitle)}</p>` : ''}
-    ${modules}
   </article>`;
 }
 
@@ -670,195 +552,9 @@ async function viewPost(id: string) {
   </article>`;
 }
 
-/* ------------------------------ lesson render ----------------------------- */
-
-function renderBox(block: Extract<Block, { kind: 'box' }>): string {
-  const title = block.title ? `<div class="box-title">${block.title}</div>` : '';
-  return `<section class="box box-${block.box}">${title}<div class="box-body">${block.html}</div></section>`;
-}
-
-function renderCheck(block: Extract<Block, { kind: 'check' }>): string {
-  const options = block.check.options
-    .map(
-      (o, i) =>
-        `<button class="opt" data-correct="${o.correct}" data-i="${i}">
-          <span class="opt-mark"></span><span>${o.text}</span></button>`,
-    )
-    .join('');
-  return `<section class="check" data-qid="${esc(block.check.qid)}">
-    <div class="check-q">${block.check.question}</div>
-    <div class="check-opts">${options}</div>
-    <div class="check-exp" hidden>${block.check.explanation}</div>
-  </section>`;
-}
-
-function renderScene(block: Extract<Block, { kind: 'scene' }>): string {
-  const beats = block.beats
-    .map(
-      (b, i) =>
-        `<button class="beat" data-beat="${i}"><span class="beat-n">${i + 1}</span>${esc(b.text)}</button>`,
-    )
-    .join('');
-  return `<section class="sceneblock" data-scene="${esc(block.id)}" style="--scene-h:${block.height}px">
-    <div class="scene-head">
-      <span class="scene-id">${esc(block.id)}</span>
-      ${block.title ? `<span class="scene-title">${esc(block.title)}</span>` : ''}
-      <div class="scene-ctl">
-        <button class="btn play" type="button">Play</button>
-        <button class="btn reset" type="button">Reset</button>
-      </div>
-    </div>
-    <div class="scene-canvas"></div>
-    <div class="beats">${beats || '<span class="dim">No narration beats.</span>'}</div>
-  </section>`;
-}
-
-function renderLessonBody(lesson: Lesson): string {
-  return lesson.blocks
-    .map((block) => {
-      switch (block.kind) {
-        case 'md':
-          return `<div class="prose">${block.html}</div>`;
-        case 'box':
-          return renderBox(block);
-        case 'scene':
-          return renderScene(block);
-        case 'check':
-          return renderCheck(block);
-      }
-    })
-    .join('');
-}
-
-/* --------------------------- scene + narration --------------------------- */
-
-interface SceneHandle {
-  host: SceneHost | null;
-  narration: Narration;
-}
-
-const activeScenes = new Map<HTMLElement, SceneHandle>();
-
-async function wireScene(section: HTMLElement, block: Extract<Block, { kind: 'scene' }>, lesson: Lesson) {
-  const canvas = section.querySelector<HTMLElement>('.scene-canvas')!;
-  const beatEls = [...section.querySelectorAll<HTMLElement>('.beat')];
-  const playBtn = section.querySelector<HTMLButtonElement>('.play')!;
-  const resetBtn = section.querySelector<HTMLButtonElement>('.reset')!;
-
-  const audio = lesson.audio ? new Audio(`./media/${lesson.audio}`) : null;
-  if (audio) audio.preload = 'auto';
-  const host = await mountScene(block.id, canvas, block.beats.map((b) => b.text));
-
-  const narration = new Narration({
-    beats: block.beats,
-    audio,
-    onBeat: (index) => {
-      beatEls.forEach((el, i) => el.classList.toggle('active', i === index));
-      beatEls[index]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      playBtn.textContent = index >= block.beats.length - 1 ? 'Replay' : 'Playing…';
-    },
-    onSceneBeat: (index) => host?.play?.(index),
-  });
-
-  activeScenes.set(section, { host, narration });
-
-  playBtn.addEventListener('click', () => {
-    narration.stop();
-    audio?.pause();
-    if (audio) {
-      audio.currentTime = 0;
-      void audio.play();
-    }
-    narration.start();
-  });
-  resetBtn.addEventListener('click', () => {
-    narration.stop();
-    audio?.pause();
-    host?.reset?.();
-    beatEls.forEach((el) => el.classList.remove('active'));
-    playBtn.textContent = 'Play';
-  });
-  beatEls.forEach((el) =>
-    el.addEventListener('click', () => {
-      audio?.pause();
-      narration.goto(Number(el.dataset.beat));
-    }),
-  );
-}
-
-async function viewLesson(id: string) {
-  let lesson = lessonCache.get(id);
-  if (!lesson) {
-    const fetched = await fetchJson<Lesson>(`./data/lessons/${id}.json`);
-    if (!fetched) {
-      app.innerHTML = `<article class="page"><header><h1>Not built yet</h1></header>
-        <p>No lesson <code>${esc(id)}</code>.</p>
-        <p>Add <code>content/courses/&lt;course&gt;/**/${esc(id)}.md</code>, set <code>publish: true</code>, then run <code>npm run build:lessons</code>.</p></article>`;
-      return;
-    }
-    lesson = fetched;
-    lessonCache.set(id, lesson);
-  }
-
-  const reading = lesson.reading
-    ? `<p class="reading">Reading: ${
-        lesson.reading.url
-          ? `<a href="${esc(lesson.reading.url)}" target="_blank" rel="noopener">${esc(lesson.reading.text)}</a>`
-          : esc(lesson.reading.text)
-      }</p>`
-    : '';
-  const back = lesson.courseId
-    ? `<a class="back" href="#/courses/${esc(lesson.courseId)}">← Course</a>`
-    : '';
-
-  app.innerHTML = `<article class="lesson">
-    <header>
-      ${back}
-      <h1>${esc(lesson.title)}</h1>
-      <div class="meta">${esc(lesson.module)} · ${esc(lesson.kind)}</div>
-      ${reading}
-    </header>
-    ${renderLessonBody(lesson)}
-  </article>`;
-
-  for (const block of lesson.blocks) {
-    if (block.kind !== 'scene') continue;
-    const section = app.querySelector<HTMLElement>(`[data-scene="${block.id}"]`);
-    if (section) await wireScene(section, block, lesson);
-  }
-
-  for (const check of app.querySelectorAll<HTMLElement>('.check')) {
-    check.addEventListener('click', (event) => {
-      const btn = (event.target as HTMLElement).closest<HTMLButtonElement>('.opt');
-      if (!btn || btn.disabled) return;
-      const correct = btn.dataset.correct === 'true';
-      btn.classList.add(correct ? 'ok' : 'bad');
-      check.querySelectorAll<HTMLButtonElement>('.opt').forEach((b) => {
-        if (b.dataset.correct === 'true') b.classList.add('ok');
-        b.disabled = true;
-      });
-      check.querySelector<HTMLElement>('.check-exp')!.hidden = false;
-      if (correct) {
-        progress.add(id);
-        saveProgress();
-      }
-    });
-  }
-}
-
 /* --------------------------------- routing -------------------------------- */
 
 function teardown() {
-  for (const [section, handle] of activeScenes) {
-    try {
-      handle.narration.stop();
-      handle.host?.destroy();
-      section.replaceWith(section.cloneNode(false));
-    } catch (error) {
-      console.warn("scene teardown failed", error);
-    }
-  }
-  activeScenes.clear();
   try {
     illustrationHost?.destroy();
   } catch (error) {
@@ -883,19 +579,11 @@ function route() {
   const post = path.match(/^#\/blog\/(.+)$/);
   if (post) return void viewPost(post[1]);
 
-  const lesson = path.match(/^#\/lesson\/(.+)$/);
-  if (lesson) return void viewLesson(lesson[1]);
-
-  const course = path.match(/^#\/courses\/(.+)$/);
-  if (course) return void viewCourse(course[1]);
-
-  if (path.startsWith('#/exploreflow')) return void viewExploreFlow();
   if (path.startsWith('#/cv')) return void viewCv();
   const illustration = path.match(/^#\/illustrations\/(.+)$/);
   if (illustration) return void viewIllustration(illustration[1]);
   if (path.startsWith('#/illustrations')) return void viewIllustrations(requestedPage, requestedCategory);
   if (path.startsWith('#/blog')) return void viewBlog(requestedPage, requestedCategory);
-  if (path.startsWith('#/courses')) return void viewCourses();
   if (path.startsWith('#/research')) return void viewResearch();
 
   viewHome();
@@ -903,7 +591,6 @@ function route() {
 }
 
 async function boot() {
-  courses = (await fetchJson<CourseManifest[]>('./data/courses.json')) || [];
   renderNav();
   document.addEventListener('click', (event) => {
     const anchor = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href^="#/"]');
