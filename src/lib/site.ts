@@ -263,14 +263,6 @@ export const illustrations: Illustration[] = [
     scene: 'flash-attention',
   },
   {
-    id: 'postmarked',
-    category: 'Distributed systems',
-    title: 'Postmarked',
-    blurb:
-      'A postal game of delivery, proof, and shared state. One trail, nine stops.',
-    scene: 'postmarked',
-  },
-  {
     id: 'kv-cache',
     category: 'LLM foundation',
     title: 'Why and how KV cache works in an autoregressive LLM',
