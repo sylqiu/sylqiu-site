@@ -397,10 +397,9 @@
       "blocks": [
         {
           "id": 0,
-          "refs": 2,
+          "refs": 1,
           "fill": 4,
           "owners": [
-            "A",
             "B"
           ]
         },
@@ -414,11 +413,9 @@
         },
         {
           "id": 2,
-          "refs": 1,
-          "fill": 4,
-          "owners": [
-            "A"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 3,
@@ -457,10 +454,7 @@
           "promptLen": 6,
           "decodeTotal": 2,
           "produced": 2,
-          "table": [
-            0,
-            2
-          ],
+          "table": [],
           "phase": "done"
         },
         {
@@ -480,17 +474,16 @@
         "B prefix hit → shares 0–1",
         "A decode · COW block 1 → 2",
         "B decode · writes block 1 in place",
-        "A hits max_new_tokens · done"
+        "A done · frees block 2 (0 → ref 1)"
       ]
     },
     {
       "blocks": [
         {
           "id": 0,
-          "refs": 2,
+          "refs": 1,
           "fill": 4,
           "owners": [
-            "A",
             "B"
           ]
         },
@@ -507,24 +500,22 @@
           "refs": 1,
           "fill": 4,
           "owners": [
-            "A"
+            "C"
           ]
         },
         {
           "id": 3,
           "refs": 1,
-          "fill": 4,
+          "fill": 1,
           "owners": [
             "C"
           ]
         },
         {
           "id": 4,
-          "refs": 1,
-          "fill": 1,
-          "owners": [
-            "C"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 5,
@@ -551,10 +542,7 @@
           "promptLen": 6,
           "decodeTotal": 2,
           "produced": 2,
-          "table": [
-            0,
-            2
-          ],
+          "table": [],
           "phase": "done"
         },
         {
@@ -574,8 +562,8 @@
           "decodeTotal": 1,
           "produced": 0,
           "table": [
-            3,
-            4
+            2,
+            3
           ],
           "phase": "decode"
         }
@@ -585,18 +573,17 @@
         "B prefix hit → shares 0–1",
         "A decode · COW block 1 → 2",
         "B decode · writes block 1 in place",
-        "A hits max_new_tokens · done",
-        "C prefill complete → blocks 3–4"
+        "A done · frees block 2 (0 → ref 1)",
+        "C prefill → reuses block 2, +3"
       ]
     },
     {
       "blocks": [
         {
           "id": 0,
-          "refs": 2,
+          "refs": 1,
           "fill": 4,
           "owners": [
-            "A",
             "B"
           ]
         },
@@ -610,27 +597,21 @@
         },
         {
           "id": 2,
-          "refs": 1,
-          "fill": 4,
-          "owners": [
-            "A"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 3,
-          "refs": 1,
-          "fill": 4,
-          "owners": [
-            "C"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 4,
-          "refs": 1,
-          "fill": 2,
-          "owners": [
-            "C"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 5,
@@ -657,10 +638,7 @@
           "promptLen": 6,
           "decodeTotal": 2,
           "produced": 2,
-          "table": [
-            0,
-            2
-          ],
+          "table": [],
           "phase": "done"
         },
         {
@@ -679,10 +657,7 @@
           "promptLen": 5,
           "decodeTotal": 1,
           "produced": 1,
-          "table": [
-            3,
-            4
-          ],
+          "table": [],
           "phase": "done"
         }
       ],
@@ -691,53 +666,42 @@
         "B prefix hit → shares 0–1",
         "A decode · COW block 1 → 2",
         "B decode · writes block 1 in place",
-        "A hits max_new_tokens · done",
-        "C prefill complete → blocks 3–4",
-        "C decode · done"
+        "A done · frees block 2 (0 → ref 1)",
+        "C prefill → reuses block 2, +3",
+        "C decode · done, frees 2–3"
       ]
     },
     {
       "blocks": [
         {
           "id": 0,
-          "refs": 2,
-          "fill": 4,
-          "owners": [
-            "A",
-            "B"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 1,
-          "refs": 1,
-          "fill": 4,
-          "owners": [
-            "B"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 2,
-          "refs": 1,
-          "fill": 4,
-          "owners": [
-            "A"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 3,
-          "refs": 1,
-          "fill": 4,
-          "owners": [
-            "C"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 4,
-          "refs": 1,
-          "fill": 2,
-          "owners": [
-            "C"
-          ]
+          "refs": 0,
+          "fill": 0,
+          "owners": []
         },
         {
           "id": 5,
@@ -764,10 +728,7 @@
           "promptLen": 6,
           "decodeTotal": 2,
           "produced": 2,
-          "table": [
-            0,
-            2
-          ],
+          "table": [],
           "phase": "done"
         },
         {
@@ -775,10 +736,7 @@
           "promptLen": 6,
           "decodeTotal": 2,
           "produced": 2,
-          "table": [
-            0,
-            1
-          ],
+          "table": [],
           "phase": "done"
         },
         {
@@ -786,10 +744,7 @@
           "promptLen": 5,
           "decodeTotal": 1,
           "produced": 1,
-          "table": [
-            3,
-            4
-          ],
+          "table": [],
           "phase": "done"
         }
       ],
@@ -798,10 +753,10 @@
         "B prefix hit → shares 0–1",
         "A decode · COW block 1 → 2",
         "B decode · writes block 1 in place",
-        "A hits max_new_tokens · done",
-        "C prefill complete → blocks 3–4",
-        "C decode · done",
-        "B decode · done"
+        "A done · frees block 2 (0 → ref 1)",
+        "C prefill → reuses block 2, +3",
+        "C decode · done, frees 2–3",
+        "B decode · done, frees 0–1"
       ]
     }
   ]

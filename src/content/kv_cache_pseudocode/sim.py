@@ -14,14 +14,14 @@ from .radix_attention import PrefixCache
 
 
 class PagedBlockPool:
-    """Concrete physical pool with a FIFO free list and reference counts."""
+    """Concrete physical pool with a LIFO free list and reference counts."""
 
     def __init__(self, size: int = 8) -> None:
         self.blocks = [
             KVBlock(block_id=i, refs=0, slots=[None] * TOKENS_PER_BLOCK)
             for i in range(size)
         ]
-        self.free = list(range(size))
+        self.free = list(reversed(range(size)))
 
     def __getitem__(self, block_id: int) -> KVBlock:
         return self.blocks[block_id]
@@ -29,7 +29,7 @@ class PagedBlockPool:
     def allocate_block(self) -> int:
         if not self.free:
             raise MemoryError("KV pool exhausted")
-        block_id = self.free.pop(0)
+        block_id = self.free.pop()
         block = self.blocks[block_id]
         block.refs = 1
         block.slots = [None] * TOKENS_PER_BLOCK
@@ -41,6 +41,8 @@ class PagedBlockPool:
 
     def free_block(self, block_id: int) -> None:
         block = self.blocks[block_id]
+        if block.refs <= 0:
+            raise ValueError(f"block {block_id} already free")
         block.refs -= 1
         if block.refs == 0:
             block.slots = [None] * TOKENS_PER_BLOCK
@@ -119,7 +121,8 @@ async def build_frames() -> list[dict]:
         request_id="A",
         prompt_len=len(prompt_a),
     )
-    await a.prefill(chunk_size=4)
+    while a.is_prefill:
+        await a.prefill(chunk_size=4)
     cache.insert(prompt_a, a.block_table)
     sequences.append(a)
     log.append("A prefill complete → blocks 0–1")
@@ -134,10 +137,10 @@ async def build_frames() -> list[dict]:
         request_id="B",
         prompt_len=len(prompt_a),
     )
-    node, matched = cache.match(b.tokens)
+    _, matched, matched_blocks = cache.match(b.tokens)
     if matched != len(b.tokens):
         raise AssertionError("B should hit A's full prompt prefix")
-    b.block_table = list(node.block_ids)
+    b.block_table = list(matched_blocks)
     pool.retain_blocks(b.block_table)
     b.num_tokens = matched
     b.state = "decoding"
@@ -159,7 +162,8 @@ async def build_frames() -> list[dict]:
     snap()
 
     await a.decode()
-    log.append("A hits max_new_tokens · done")
+    pool.free_sequence(a)
+    log.append("A done · frees block 2 (0 → ref 1)")
     snap()
 
     prompt_c = [21, 22, 23, 24, 25]
@@ -172,20 +176,24 @@ async def build_frames() -> list[dict]:
         request_id="C",
         prompt_len=len(prompt_c),
     )
-    c.block_table = [
-        pool.allocate_block() for _ in range(ceil(len(prompt_c) / TOKENS_PER_BLOCK))
-    ]
-    await c.prefill(chunk_size=len(prompt_c))
+    while c.is_prefill:
+        await c.prefill(chunk_size=4)
     sequences.append(c)
-    log.append("C prefill complete → blocks 3–4")
+    log.append(
+        f"C prefill → reuses block {c.block_table[0]}, +{c.block_table[1]}"
+    )
     snap()
 
     await c.decode()
-    log.append("C decode · done")
+    freed_c = list(c.block_table)
+    pool.free_sequence(c)
+    log.append(f"C decode · done, frees {freed_c[0]}–{freed_c[-1]}")
     snap()
 
     await b.decode()
-    log.append("B decode · done")
+    freed_b = list(b.block_table)
+    pool.free_sequence(b)
+    log.append(f"B decode · done, frees {freed_b[0]}–{freed_b[-1]}")
     snap()
 
     return frames

@@ -50,17 +50,19 @@ class Sequence:
         return self.state == "finished"
 
     async def prefill(self, chunk_size: int) -> None:
-        """Process up to chunk_size prompt tokens and append their KV."""
+        """Process one chunk of up to chunk_size prompt tokens."""
         from .paged_attention import append_kv
 
         if self.block_pool is None:
             raise RuntimeError("sequence has no block pool")
-        while self.num_tokens < len(self.tokens):
-            end = min(self.num_tokens + chunk_size, len(self.tokens))
-            while self.num_tokens < end:
-                token_id = self.tokens[self.num_tokens]
-                append_kv(self, project_kv(token_id), self.block_pool)
-        self.state = "decoding"
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        end = min(self.num_tokens + chunk_size, len(self.tokens))
+        while self.num_tokens < end:
+            token_id = self.tokens[self.num_tokens]
+            append_kv(self, project_kv(token_id), self.block_pool)
+        if self.num_tokens == len(self.tokens):
+            self.state = "decoding"
 
     async def decode(self) -> None:
         """Generate one token and append its KV; update finished state."""
@@ -99,6 +101,6 @@ class RadixNode:
 
     token_ids: list[int]
     block_ids: list[int]
-    children: dict[int, "RadixNode"]
+    children: dict[tuple[int, ...], "RadixNode"] = field(default_factory=dict)
     ref_count: int = 0
     last_access_time: int = 0

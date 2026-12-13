@@ -3,6 +3,11 @@ from math import ceil
 from .core_objects import BlockPool, RadixNode, TOKENS_PER_BLOCK
 
 
+def block_key(token_ids: list[int]) -> tuple[int, ...]:
+    """Key a child edge by its leading block of tokens."""
+    return tuple(token_ids[:TOKENS_PER_BLOCK])
+
+
 def longest_common_prefix(left: list[int], right: list[int]) -> int:
     """Length of the longest shared prefix between two token lists."""
     limit = min(len(left), len(right))
@@ -17,12 +22,15 @@ def split_edge(
     node: RadixNode,
     prefix_length: int,
 ) -> RadixNode:
-    """Split a compressed edge and return the shared-prefix node."""
-    if prefix_length >= len(node.token_ids):
+    """Split a compressed edge on a block boundary; return the prefix node."""
+    aligned = (prefix_length // TOKENS_PER_BLOCK) * TOKENS_PER_BLOCK
+    if aligned == 0:
+        return parent
+    if aligned >= len(node.token_ids):
         return node
-    suffix = node.token_ids[prefix_length:]
+    split_block = aligned // TOKENS_PER_BLOCK
+    suffix = node.token_ids[aligned:]
     original_blocks = node.block_ids
-    split_block = prefix_length // TOKENS_PER_BLOCK
 
     child = RadixNode(
         token_ids=suffix,
@@ -31,10 +39,10 @@ def split_edge(
         ref_count=node.ref_count,
         last_access_time=node.last_access_time,
     )
-    node.token_ids = node.token_ids[:prefix_length]
-    node.block_ids = original_blocks[: split_block + 1]
-    node.children = {suffix[0]: child}
-    parent.children[node.token_ids[0]] = node
+    node.token_ids = node.token_ids[:aligned]
+    node.block_ids = original_blocks[:split_block]
+    node.children = {block_key(suffix): child}
+    parent.children[block_key(node.token_ids)] = node
     return node
 
 
@@ -50,11 +58,12 @@ def allocate_blocks(
 def match_prefix(
     root: RadixNode,
     token_ids: list[int],
-) -> tuple[RadixNode, int]:
-    """Return the deepest cached prefix node and its token count."""
+) -> tuple[RadixNode, int, list[int]]:
+    """Return (deepest_node, matched_tokens, matched_blocks) along the path."""
     node, matched = root, 0
+    matched_blocks: list[int] = []
     while matched < len(token_ids):
-        child = node.children.get(token_ids[matched])
+        child = node.children.get(block_key(token_ids[matched:]))
         if child is None:
             break
         common = longest_common_prefix(
@@ -63,10 +72,20 @@ def match_prefix(
         )
         if common == 0:
             break
-        if common < len(child.token_ids):
-            child = split_edge(node, child, common)
+        partial_leaf = (
+            len(child.token_ids) % TOKENS_PER_BLOCK != 0
+            and matched + common < len(token_ids)
+        )
+        if common < len(child.token_ids) or partial_leaf:
+            aligned = (common // TOKENS_PER_BLOCK) * TOKENS_PER_BLOCK
+            if aligned == 0:
+                break
+            child = split_edge(node, child, aligned)
+            matched_blocks.extend(child.block_ids)
+            return child, matched + aligned, matched_blocks
+        matched_blocks.extend(child.block_ids)
         node, matched = child, matched + common
-    return node, matched
+    return node, matched, matched_blocks
 
 
 def insert(
@@ -79,12 +98,13 @@ def insert(
     suffix = token_ids[matched:]
     if not suffix:
         return node
+    start_block = matched // TOKENS_PER_BLOCK
     child = RadixNode(
         token_ids=suffix,
-        block_ids=block_ids[matched // TOKENS_PER_BLOCK:],
+        block_ids=block_ids[start_block:],
         children={},
     )
-    node.children[suffix[0]] = child
+    node.children[block_key(suffix)] = child
     return child
 
 
@@ -94,9 +114,9 @@ class PrefixCache:
     def __init__(self) -> None:
         self.root = RadixNode(token_ids=[], block_ids=[], children={})
 
-    def match(self, token_ids: list[int]) -> tuple[RadixNode, int]:
+    def match(self, token_ids: list[int]) -> tuple[RadixNode, int, list[int]]:
         return match_prefix(self.root, token_ids)
 
     def insert(self, token_ids: list[int], block_ids: list[int]) -> None:
-        node, matched = self.match(token_ids)
+        node, matched, _ = self.match(token_ids)
         insert(node, token_ids, matched, block_ids)
