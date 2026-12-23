@@ -1,12 +1,15 @@
 /**
- * Illustration: FlashAttention, from the definition to kernels.
+ * Illustration: FlashAttention, from hardware memory hierarchies to kernels.
  *
- * 1  attention by definition
- * 2  GPU and TPU memory architectures
- * 3  tiling + online softmax, focused on data movement
- * 4  variants: masks, layouts, precision, platforms
- * 5  tiling + online softmax, focused on data movement
- * 6  kernels: v1 -> v4, PyTorch, Triton, CUTLASS, Blackwell, ROCm, Pallas, FP8
+ * A stacked explainer: six sections, each its own live SVG figure, read top to bottom.
+ *  1  hardware preliminary — CPU host, GPU (HBM3/L2/SMEM) vs TPU (HBM/VMEM/MXU), bandwidth ladder
+ *  2  attention by definition — Q·K^T / √d, softmax(exp & Σ), weighted sum over V
+ *  3  naive implementation — real Tesla T4 trace with materialized N×N S and P in HBM
+ *  4  fused attention — one kernel, no N×N intermediates in HBM (Tesla T4 trace)
+ *  5  FlashAttention — tiled online-softmax update (m, ℓ, α, p, Õ) in on-chip SRAM
+ *  6  kernels — v1 → v4 schedule evolution and PyTorch, Triton, CUTLASS, Blackwell, ROCm, Pallas, FP8
+ *
+ * Formulas are live SVG text with real sub/superscript tspans (no foreignObject).
  */
 import type { SceneFactory } from "../lib/registry.ts";
 import { styleCodeBlocks, escapeHtml } from "../lib/code-highlight.ts";
@@ -16,50 +19,288 @@ import {
   s,
   txtInto,
   attachSvgControls,
+  prefersReducedMotion,
+  easeOutCubic,
+  segmentEase,
   type TxtOpts,
   type SvgControls,
   type SvgButtonOpts,
 } from "../lib/illustration-kit.ts";
 
 const VB_W = 720;
-let currentArt: SVGGElement | null = null;
-let currentControls: SvgControls | null = null;
+const MATH_FONT = "ui-monospace, SFMono-Regular, Menlo, monospace";
 
-function txt(x: number, y: number, content: string, o: TxtOpts = {}): SVGTextElement {
-  if (!currentArt) throw new Error("txt() called outside a draw");
-  return txtInto(currentArt, x, y, content, o);
+/* ----------------------------- motion & curves ---------------------------- */
+
+function clamp01(t: number): number {
+  return Math.min(1, Math.max(0, t));
 }
 
-function marker(id: string, color: string): SVGMarkerElement {
+function easeInOutCubic(t: number): number {
+  const x = clamp01(t);
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+type Pt = { x: number; y: number };
+
+function cubicPoint(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: number): Pt {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return {
+    x: uuu * p0.x + 3 * uu * t * p1.x + 3 * u * tt * p2.x + ttt * p3.x,
+    y: uuu * p0.y + 3 * uu * t * p1.y + 3 * u * tt * p2.y + ttt * p3.y,
+  };
+}
+
+function quadPoint(p0: Pt, p1: Pt, p2: Pt, t: number): Pt {
+  const u = 1 - t;
+  return {
+    x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+    y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+  };
+}
+
+/* ------------------------------- svg helpers ------------------------------ */
+
+type ExtTxtOpts = TxtOpts & { opacity?: number };
+
+function addTxt(parent: SVGElement, x: number, y: number, content: string, o: ExtTxtOpts = {}): SVGTextElement {
+  const node = txtInto(parent, x, y, content, o);
+  if (o.opacity !== undefined) node.setAttribute("opacity", String(o.opacity));
+  return node;
+}
+
+type MathToken = { text: string; kind: "base" | "sub" | "sup" };
+
+function parseMath(input: string): MathToken[] {
+  const out: MathToken[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if ((ch === "_" || ch === "^") && i + 1 < input.length) {
+      const kind: MathToken["kind"] = ch === "_" ? "sub" : "sup";
+      i += 1;
+      if (input[i] === "{") {
+        const end = input.indexOf("}", i);
+        const body = input.slice(i + 1, end < 0 ? input.length : end);
+        out.push({ text: body, kind });
+        i = end < 0 ? input.length : end + 1;
+      } else {
+        out.push({ text: input[i], kind });
+        i += 1;
+      }
+    } else {
+      let j = i;
+      while (j < input.length && input[j] !== "_" && input[j] !== "^") j += 1;
+      out.push({ text: input.slice(i, j), kind: "base" });
+      i = j;
+    }
+  }
+  return out;
+}
+
+/**
+ * Render math typography as live SVG <text> with real <tspan> subscripts and superscripts.
+ */
+function tex(
+  art: SVGElement,
+  x: number,
+  y: number,
+  math: string,
+  o: {
+    size?: number;
+    align?: "left" | "center" | "right";
+    color?: string;
+    weight?: number;
+    opacity?: number;
+  } = {},
+): SVGTextElement {
+  const size = o.size ?? 12;
+  const tokens = parseMath(math);
+  const anchor = o.align === "center" ? "middle" : o.align === "right" ? "end" : "start";
+  const node = s("text", {
+    x,
+    y,
+    "font-size": size,
+    fill: o.color ?? C.fg,
+    "text-anchor": anchor,
+    "font-family": MATH_FONT,
+  });
+  if (o.weight !== undefined) node.setAttribute("font-weight", String(o.weight));
+  if (o.opacity !== undefined) node.setAttribute("opacity", String(o.opacity));
+  let shift = 0;
+  for (const token of tokens) {
+    const target = token.kind === "base" ? 0 : token.kind === "sub" ? 2.5 : -size * 0.34;
+    const dy = target - shift;
+    const attrs: Record<string, string | number> = {
+      "font-size": token.kind === "base" ? size : Math.round(size * 0.78 * 10) / 10,
+    };
+    if (Math.abs(dy) > 0.01) attrs.dy = Math.round(dy * 100) / 100;
+    const span = s("tspan", attrs);
+    span.textContent = token.text;
+    node.appendChild(span);
+    shift = target;
+  }
+  art.appendChild(node);
+  return node;
+}
+
+function makeMarker(id: string, color: string): SVGMarkerElement {
   const m = s("marker", {
     id,
     viewBox: "0 0 10 10",
-    refX: "9",
+    refX: "8.5",
     refY: "5",
     markerWidth: "5",
     markerHeight: "5",
     orient: "auto-start-reverse",
   });
-  m.appendChild(s("path", { d: "M 0 0 L 10 5 L 0 10 z", fill: color }));
+  m.appendChild(s("path", { d: "M 0 1 L 9 5 L 0 9 z", fill: color }));
   return m;
 }
 
-function arrow(art: SVGGElement, x1: number, y1: number, x2: number, y2: number, color: string, id: string, width = 1.2): void {
-  art.appendChild(s("line", { x1, y1, x2, y2, stroke: color, "stroke-width": width, "marker-end": "url(#" + id + ")" }));
+function makeDefs(secIndex: number): SVGDefsElement {
+  const p = "fa-s" + secIndex + "-";
+  const defs = s("defs");
+  defs.append(
+    makeMarker(p + "arw-a", C.accent),
+    makeMarker(p + "arw-t", C.teal),
+    makeMarker(p + "arw-d", C.dim),
+    makeMarker(p + "arw-g", C.ok),
+    makeMarker(p + "arw-w", C.warn),
+    makeMarker(p + "arw-p", C.purple),
+    makeMarker(p + "arw-b", C.bad),
+  );
+  const glow = s("filter", { id: p + "glow", x: "-35%", y: "-35%", width: "170%", height: "170%" });
+  glow.appendChild(s("feGaussianBlur", { stdDeviation: "2.6", result: "blur" }));
+  const merge = s("feMerge");
+  merge.append(s("feMergeNode", { in: "blur" }), s("feMergeNode", { in: "SourceGraphic" }));
+  glow.appendChild(merge);
+  defs.appendChild(glow);
+
+  const grad = s("linearGradient", { id: p + "card", x1: "0", y1: "0", x2: "0", y2: "1" });
+  grad.append(
+    s("stop", { offset: "0%", "stop-color": "#1a2130", "stop-opacity": "0.62" }),
+    s("stop", { offset: "100%", "stop-color": "#131822", "stop-opacity": "0.46" }),
+  );
+  defs.appendChild(grad);
+  return defs;
 }
 
-function svgBtn(
-  _art: SVGGElement,
-  x: number,
-  y: number,
-  w: number,
-  label: string,
-  onClick: () => void,
-  on = true,
-  opts?: SvgButtonOpts,
-): void {
-  currentControls?.button(x, y, w, label, onClick, on, opts);
+function bead(art: SVGElement, x: number, y: number, color: string, r = 3.2, opacity = 1): void {
+  if (opacity <= 0.02) return;
+  art.appendChild(s("circle", { cx: x, cy: y, r: r * 2.4, fill: color, "fill-opacity": 0.22 * opacity }));
+  art.appendChild(s("circle", { cx: x, cy: y, r, fill: color, "fill-opacity": 0.96 * opacity }));
+  art.appendChild(s("circle", { cx: x, cy: y, r: r * 0.44, fill: C.fg, "fill-opacity": 0.9 * opacity }));
 }
+
+function cubicPath(
+  art: SVGElement,
+  p0: Pt,
+  p1: Pt,
+  p2: Pt,
+  p3: Pt,
+  o: {
+    stroke: string;
+    width?: number;
+    opacity?: number;
+    dash?: string;
+    markerEnd?: string;
+    beadT?: number;
+    beadColor?: string;
+    beadR?: number;
+  },
+): void {
+  const d =
+    "M " +
+    p0.x.toFixed(1) +
+    " " +
+    p0.y.toFixed(1) +
+    " C " +
+    p1.x.toFixed(1) +
+    " " +
+    p1.y.toFixed(1) +
+    ", " +
+    p2.x.toFixed(1) +
+    " " +
+    p2.y.toFixed(1) +
+    ", " +
+    p3.x.toFixed(1) +
+    " " +
+    p3.y.toFixed(1);
+  const attrs: Record<string, string | number> = {
+    d,
+    fill: "none",
+    stroke: o.stroke,
+    "stroke-width": o.width ?? 1.4,
+    "stroke-opacity": o.opacity ?? 0.8,
+    "stroke-linecap": "round",
+  };
+  if (o.dash) attrs["stroke-dasharray"] = o.dash;
+  if (o.markerEnd) attrs["marker-end"] = o.markerEnd;
+  art.appendChild(s("path", attrs));
+  if (o.beadT !== undefined && o.beadT > 0.02 && o.beadT < 0.98) {
+    const pt = cubicPoint(p0, p1, p2, p3, o.beadT);
+    const fade = Math.min(1, Math.min(o.beadT / 0.14, (1 - o.beadT) / 0.14));
+    bead(art, pt.x, pt.y, o.beadColor ?? o.stroke, o.beadR ?? 3.1, fade * (o.opacity ?? 0.9));
+  }
+}
+
+function quadPath(
+  art: SVGElement,
+  p0: Pt,
+  p1: Pt,
+  p2: Pt,
+  o: {
+    stroke: string;
+    width?: number;
+    opacity?: number;
+    dash?: string;
+    markerEnd?: string;
+    beadT?: number;
+    beadColor?: string;
+    beadR?: number;
+  },
+): void {
+  const d =
+    "M " +
+    p0.x.toFixed(1) +
+    " " +
+    p0.y.toFixed(1) +
+    " Q " +
+    p1.x.toFixed(1) +
+    " " +
+    p1.y.toFixed(1) +
+    ", " +
+    p2.x.toFixed(1) +
+    " " +
+    p2.y.toFixed(1);
+  const attrs: Record<string, string | number> = {
+    d,
+    fill: "none",
+    stroke: o.stroke,
+    "stroke-width": o.width ?? 1.5,
+    "stroke-opacity": o.opacity ?? 0.85,
+    "stroke-linecap": "round",
+  };
+  if (o.dash) attrs["stroke-dasharray"] = o.dash;
+  if (o.markerEnd) attrs["marker-end"] = o.markerEnd;
+  art.appendChild(s("path", attrs));
+  if (o.beadT !== undefined && o.beadT > 0.02 && o.beadT < 0.98) {
+    const pt = quadPoint(p0, p1, p2, o.beadT);
+    const fade = Math.min(1, Math.min(o.beadT / 0.14, (1 - o.beadT) / 0.14));
+    bead(art, pt.x, pt.y, o.beadColor ?? o.stroke, o.beadR ?? 3.2, fade * (o.opacity ?? 0.95));
+  }
+}
+
+/* ------------------------------- data & specs ----------------------------- */
 
 interface Sec {
   id: string;
@@ -69,60 +310,6 @@ interface Sec {
   prose?: string[];
 }
 
-const SECS: Sec[] = [
-  {
-    id: "memory",
-    title: "Hardware preliminary",
-    blurb:
-      "The CPU orchestrates; GPU programs stage tiles explicitly through SMEM and rely on caches; TPU programs hand tiles to the compiler, which schedules CMEM and the MXU. Unified memory removes explicit copies, but not HBM bandwidth.",
-    h: 590,
-  },
-  {
-    id: "definition",
-    title: "Attention as softmax(QK^T)V",
-    blurb:
-      "Take one query Q, pair it with every key K and get those logits, then turn them into weights with a softmax, then pair each weight with its value V and sum.",
-    h: 510,
-  },
-  {
-    id: "naive",
-    title: "Naive implementation",
-    blurb:
-      "If implemented as above, a sequence of kernels will be launched and the N×N score and probability matrices will be materialized in HBM. The trace shows CPU launches, HBM reads/writes, compute-active time, and the memory and communication traffic bill.",
-    h: 492,
-  },
-  {
-    id: "fused",
-    title: "Fused attention: one kernel, no intermediates",
-    blurb:
-      "The same workload through PyTorch's fused SDPA. One kernel reads Q/K/V and writes O; S and P never exist as whole tensors. This is the memory-efficient SM75 path, not exactly FlashAttention, but very close.",
-    h: 446,
-  },
-  {
-    id: "tiling",
-    title: "FlashAttention: better scale up KV with online-softmax update",
-    blurb:
-      "Q meets the new K to form a logit s. That logit updates the running maximum m and the running denominator ℓ, and produces the new weight p = exp(s − m). Then p, ℓ and the new V flow can be used to update O: p·V is accumulated and ℓ normalizes the result. Everything can be done in one kernel.",
-    h: 670,
-  },
-
-];
-
-const N = 4;
-const D = 3;
-const QVALS = Array.from({ length: N }, (_, i) =>
-  Array.from({ length: D }, (_, j) => Math.sin((i + 1) * 0.7 + (j + 1) * 0.4)),
-);
-const KVALS = Array.from({ length: N }, (_, i) =>
-  Array.from({ length: D }, (_, j) => Math.cos((i + 1) * 0.5 + (j + 1) * 0.8)),
-);
-const VALUES = Array.from({ length: N }, (_, i) =>
-  Array.from({ length: D }, (_, j) => Math.cos(i * 1.1 + j * 0.7)),
-);
-const SCORES = QVALS.map((q) =>
-  KVALS.map((k) => q.reduce((sum, qv, idx) => sum + qv * k[idx], 0) / Math.sqrt(D)),
-);
-
 interface CodeSample {
   title: string;
   lang: "python" | "cuda" | "cpp";
@@ -131,6 +318,95 @@ interface CodeSample {
   code: string;
   refs: string;
 }
+
+const DEF_LOGITS: number[][] = [
+  [-0.45, 0.85, 1.32, 0.12],
+  [1.15, -0.30, 0.42, 0.78],
+  [0.25, 1.40, -0.55, 0.60],
+  [-0.20, 0.35, 0.65, 1.25],
+];
+
+const DEF_WEIGHTS: number[][] = DEF_LOGITS.map((row) => {
+  const m = Math.max(...row);
+  const exps = row.map((v) => Math.exp(v - m));
+  const sum = exps.reduce((a, b) => a + b, 0);
+  return exps.map((v) => v / sum);
+});
+
+const NAIVE_TRACE = {
+  total: 61.3,
+  steps: [
+    {
+      label: "QKᵀ",
+      short: "QKᵀ",
+      cpu: [0.46, 6.06],
+      gpu: [5.86, 15.61],
+      kind: "tensor",
+      kernel: "turing_fp16_s1688gemm",
+      read: "Q, K",
+      write: "S",
+      readBytes: "32 MiB",
+      writeBytes: "1 GiB",
+      color: C.ok,
+      detail: "matrix multiply on tensor cores",
+    },
+    {
+      label: "scale/mask",
+      short: "scale",
+      cpu: [6.16, 6.34],
+      gpu: [15.61, 24.38],
+      kind: "vector",
+      kernel: "vectorized_elementwise",
+      read: "S",
+      write: "S",
+      readBytes: "1 GiB",
+      writeBytes: "1 GiB",
+      color: C.warn,
+      detail: "1/√d scale + causal mask in HBM",
+    },
+    {
+      label: "softmax",
+      short: "softmax",
+      cpu: [6.36, 10.33],
+      gpu: [24.38, 54.11],
+      kind: "vector",
+      kernel: "cunn_SoftMaxForward",
+      read: "S",
+      write: "P",
+      readBytes: "1 GiB",
+      writeBytes: "1 GiB",
+      color: C.warn,
+      detail: "row-wise exp, sum, normalize over N×N",
+    },
+    {
+      label: "PV",
+      short: "PV",
+      cpu: [10.35, 10.60],
+      gpu: [54.11, 61.25],
+      kind: "tensor",
+      kernel: "turing_fp16_s1688gemm",
+      read: "P, V",
+      write: "O",
+      readBytes: "1.02 GiB",
+      writeBytes: "16 MiB",
+      color: C.ok,
+      detail: "matrix multiply on tensor cores",
+    },
+  ],
+} as const;
+
+const TILE_SCORES_BY_Q: number[][] = [
+  [-0.68, -1.14, 0.34],
+  [0.12, -0.40, 0.80],
+  [0.20, -0.10, 0.45],
+  [-0.30, 0.10, 0.05],
+];
+
+const TILE_VALUES: number[][] = [
+  [Math.cos(0 * 1.1 + 0 * 0.7), Math.cos(0 * 1.1 + 1 * 0.7), Math.cos(0 * 1.1 + 2 * 0.7)],
+  [Math.cos(1 * 1.1 + 0 * 0.7), Math.cos(1 * 1.1 + 1 * 0.7), Math.cos(1 * 1.1 + 2 * 0.7)],
+  [Math.cos(2 * 1.1 + 0 * 0.7), Math.cos(2 * 1.1 + 1 * 0.7), Math.cos(2 * 1.1 + 2 * 0.7)],
+];
 
 const KERNEL_CODE: CodeSample[] = [
   {
@@ -238,7 +514,7 @@ def _attn_fwd(Q, K, V, O, sm_scale,
     note:
       "This is a CuTe/CUTLASS-style schedule sketch, not a complete translation unit. __global__ marks a host-launched kernel, __shared__ places a tile in per-CTA shared memory (SMEM), half is fp16, and barrier is an arrive/wait barrier. A TMA descriptor (TmaDescriptor, make_tma_copy) describes an asynchronous bulk copy; copy(tmaK.with(barK), ...) enqueues it. WGMMA is Hopper's warpgroup matrix instruction, and GMMA::ScaleOut says whether to overwrite or accumulate.",
     code: `// Sketch, not a full TU: BQ, BK, D, num_k_tiles, warp_idx,
-// sQ_desc, sK_desc, and idesc come from the enclosing CUTLASS kernel.
+// and SMEM descriptors come from the enclosing CUTLASS kernel.
 // One CTA owns BQ query rows. Warp 0 is the producer (TMA);
 // the other warps are consumers (WGMMA + online softmax).
 #include <cute/tensor.hpp>
@@ -268,16 +544,23 @@ __global__ void flash_fwd_h100(const half* Q, const half* K,
       copy(tmaV.with(barV), V + kt * BK * D, sV);
     }
   } else {                                    // consumer warpgroups
-    float m[BQ], l[BQ], acc[BQ][D];
+    // Separate accumulators: s holds BQ x BK scores/weights; o holds BQ x D output.
+    float m[BQ], l[BQ], s[BQ][BK], o[BQ][D] = {0};
+    for (int r = 0; r < BQ; ++r) { m[r] = -INFINITY; l[r] = 0.f; }
+
     for (int kt = 0; kt < num_k_tiles; ++kt) {
       barK.wait(0);   // wait for the K tile
-      // WGMMA: warpgroup matrix multiply-accumulate. ScaleOut::Zero
-      // overwrites the accumulator; ScaleOut::One accumulates into it.
-      wgmma(acc, sQ, sK, GMMA::ScaleOut::Zero);   // S = Q K^T
-      online_softmax(acc, m, l);                  // rescale by exp(m_old - m_new)
+      // WGMMA: ScaleOut::Zero overwrites s; ScaleOut::One accumulates into o.
+      wgmma(s, sQ, sK, GMMA::ScaleOut::Zero);     // S = Q K^T
+      // Update m/l, rescale o by exp(m_old - m_new), and write P into s.
+      online_softmax(s, o, m, l);
       barV.wait(0);   // wait for the V tile
-      wgmma(acc, acc, sV, GMMA::ScaleOut::One);   // O += P V
+      wgmma(o, s, sV, GMMA::ScaleOut::One);       // O_tilde += P V
     }
+    // Normalize once at the end: O = O_tilde / l, then store to HBM.
+    for (int r = 0; r < BQ; ++r)
+      for (int c = 0; c < D; ++c) o[r][c] /= l[r];
+    store_tile(O + blockIdx.x * BQ * D, o);
   }
 }`,
     refs:
@@ -288,9 +571,9 @@ __global__ void flash_fwd_h100(const half* Q, const half* K,
     lang: "cuda",
     tag: "v4 · B200 · SM100",
     note:
-      "Blackwell's tcgen05 path moves the accumulator out of registers into Tensor Memory (TMEM). tcgen05_alloc reserves TMEM columns and returns an address; tcgen05_mma issues the 2-SM matrix instruction; idesc is the instruction descriptor (dtype, shape, transpose); tcgen05_commit and mma_bar order completion; tcgen05_ld/st move the softmax tile between TMEM and registers. elect_one_sync picks one thread for the allocation.",
-    code: `// Sketch, not a full TU: BQ, BK, D, num_k_tiles, sQ_desc, sK_desc,
-// sV_desc, and idesc come from the enclosing kernel.
+      "Blackwell's tcgen05 path moves the accumulator out of registers into Tensor Memory (TMEM). tcgen05_alloc reserves TMEM columns and returns an address; tcgen05_mma issues the 2-SM matrix instruction with UMMA::ScaleOut selecting overwrite vs accumulate; idesc is the instruction descriptor (dtype, shape, transpose); tcgen05_commit and mma_bar order completion; tcgen05_ld/st move the softmax tile between TMEM and registers. elect_one_sync picks one thread for the allocation.",
+    code: `// Sketch, not a full TU: BK, D, num_k_tiles, sQ_desc, sK_desc,
+// sV_desc, and idesc come from the enclosing SM100 kernel.
 // A CTA pair owns 256 Q rows; K/V tiles arrive by TMA.
 #include <cuda/barrier>
 
@@ -314,20 +597,25 @@ __global__ void flash_fwd_b200(const half* Q, const half* K,
     barK.wait(0);
 
     // tcgen05_mma = Blackwell 2-SM matrix multiply-accumulate.
-    // idesc describes operand dtype/shape/transpose; ScaleOut::Zero resets.
+    // idesc describes operand dtype/shape/transpose; UMMA::ScaleOut::Zero resets.
     tcgen05_mma(tmem_addr + 0, sQ_desc, sK_desc, idesc,
-                GMMA::ScaleOut::Zero, mma_bar);
+                UMMA::ScaleOut::Zero, mma_bar);
     tcgen05_commit(mma_bar);   // make the MMA visible to the barrier
     mma_bar.wait(0);
 
     // tcgen05_ld/st copy between TMEM and registers around the softmax.
-    tcgen05_ld(tmem_addr + 0, s_reg);     // S tile -> registers
-    online_softmax(s_reg, m, l);
-    tcgen05_st(s_reg, tmem_addr + 0);     // P tile -> TMEM
+    tcgen05_ld(tmem_addr + 0, s_reg);       // S tile -> registers
+    online_softmax(s_reg, m, l, alpha);     // updates m, l; P in s_reg; alpha = exp(m_old - m_new)
+    if (kt > 0) rescale_tmem(tmem_addr + 256, alpha);  // O_tilde *= alpha in TMEM
+    tcgen05_st(s_reg, tmem_addr + 0);       // P tile -> TMEM
     barV.wait(0);
+    // Zero-init O_tilde on kt == 0; accumulate on subsequent tiles.
     tcgen05_mma(tmem_addr + 256, tmem_addr + 0, sV_desc, idesc,
-                GMMA::ScaleOut::One, mma_bar);   // O += P V
+                kt == 0 ? UMMA::ScaleOut::Zero : UMMA::ScaleOut::One,
+                mma_bar);                   // O_tilde += P V
   }
+  // Divide O_tilde in TMEM by l once after the loop and write O to HBM.
+  normalize_and_store_tmem(tmem_addr + 256, l, O);
 }`,
     refs:
       '<p class="ill-refs"><a href="https://github.com/Dao-AILab/flash-attention">Dao-AILab/flash-attention (v4)</a> · <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">CUDA tcgen05 / TMEM guide</a></p>',
@@ -337,7 +625,7 @@ __global__ void flash_fwd_b200(const half* Q, const half* K,
     lang: "python",
     tag: "MI300 · MFMA",
     note:
-      "CDNA3 is AMD's data-center GPU architecture, and MFMA is its matrix instruction. The Triton loop is the same as the NVIDIA card, but the launch knobs differ: matrix_instr_nonkdim=32 selects 32x32 MFMA shapes, waves_per_eu controls how many wavefronts share a compute unit, and num_stages pipelines shared-memory (LDS) loads. grid is the number of programs; each owns BLOCK_M query rows.",
+      "CDNA3 is AMD's data-center GPU architecture, and MFMA is its matrix instruction. The Triton loop is the same as the NVIDIA card, but the launch knobs differ: matrix_instr_nonkdim=32 selects 32x32 MFMA shapes, waves_per_eu sets a minimum wavefront occupancy target per SIMD/EU for register budgeting, and num_stages pipelines shared-memory (LDS) loads. grid is the number of programs; each owns BLOCK_M query rows.",
     code: `# CDNA3 (MI300): the same online-softmax loop, lowered to MFMA.
 # Triton launch knobs select 32x32 MFMA shapes and LDS/occupancy tradeoffs.
 @triton.jit
@@ -379,10 +667,10 @@ def _attn_fwd_rocm(Q, K, V, O, sm_scale, stride_m, stride_k, N_CTX,
              + tl.arange(0, BLOCK_M)[:, None] * stride_m
              + tl.arange(0, HEAD_DIM)[None, :], acc / l_i[:, None])
 
-# grid = number of programs. num_warps/num_stages and the MFMA shape
-# are launch-time tuning knobs; waves_per_eu limits occupancy per CU.
-_attn_fwd_rocm[(grid_m, grid_h)](..., num_warps=8, num_stages=2,
-                                 matrix_instr_nonkdim=32, waves_per_eu=1)`,
+# 1D grid matching single-head program_id(0). waves_per_eu sets a minimum
+# wavefront occupancy target per SIMD/EU for register budgeting.
+_attn_fwd_rocm[(grid_m,)](..., num_warps=8, num_stages=2,
+                          matrix_instr_nonkdim=32, waves_per_eu=1)`,
     refs:
       '<p class="ill-refs"><a href="https://github.com/ROCm/composable_kernel">Composable Kernel</a> · <a href="https://rocm.docs.amd.com/">ROCm docs</a> · <a href="https://github.com/triton-lang/triton">Triton on AMD</a></p>',
   },
@@ -391,52 +679,60 @@ _attn_fwd_rocm[(grid_m, grid_h)](..., num_warps=8, num_stages=2,
     lang: "python",
     tag: "TPU v5e / v6e",
     note:
-      "Pallas is JAX's kernel language for TPU and GPU. pl.pallas_call launches a kernel over a grid; pl.BlockSpec says which slice of each input the program sees and how the block index maps to it. q_ref[...] reads the block and o_ref[...] = ... writes it. jnp is JAX's NumPy-like API; jax.ShapeDtypeStruct declares the output shape and dtype. XLA maps the block to CMEM and the MXU.",
-    code: `import jax
+      "Pallas is JAX's kernel language for TPU and GPU. pl.pallas_call launches a kernel over a grid; pl.BlockSpec says which slice of each input the program sees and how the block index maps to it. q_ref[...] reads the block and o_ref[...] = ... writes it. jnp is JAX's NumPy-like API; jax.ShapeDtypeStruct declares the output shape and dtype. XLA maps the block to VMEM and the MXU.",
+    code: `import functools
+import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
-# Pallas passes each input as a ref (a view of one block), not a whole tensor.
-def flash_kernel(q_ref, k_ref, v_ref, o_ref, *, BQ: int, BK: int, D: int):
-    # q_ref[...] reads the current block into a JAX array; astype is a cast.
+# 2D grid (Q tiles, K/V tiles): XLA streams one (BK, D) K/V block at a time into VMEM.
+def flash_kernel(q_ref, k_ref, v_ref, o_ref, m_ref, l_ref, acc_ref, *, num_k: int):
+    j = pl.program_id(1)
+    bq, d = q_ref.shape
     q = q_ref[...].astype(jnp.float32)
+    k = k_ref[...].astype(jnp.float32)
+    v = v_ref[...].astype(jnp.float32)
 
-    # Running softmax state. jnp.full/zeros allocate arrays on the TPU.
-    m = jnp.full((BQ,), -jnp.inf, jnp.float32)
-    l = jnp.zeros((BQ,), jnp.float32)
-    acc = jnp.zeros((BQ, D), jnp.float32)
+    # Carry running softmax state in VMEM scratch refs across K/V tiles.
+    m = jnp.where(j == 0, jnp.full((bq,), -jnp.inf, jnp.float32), m_ref[...])
+    l = jnp.where(j == 0, jnp.zeros((bq,), jnp.float32), l_ref[...])
+    acc = jnp.where(j == 0, jnp.zeros((bq, d), jnp.float32), acc_ref[...])
 
-    for kt in range(k_ref.shape[0]):
-        k = k_ref[kt].astype(jnp.float32)
-        v = v_ref[kt].astype(jnp.float32)
+    # jnp.dot lowers to the MXU; online softmax runs on the vector unit.
+    s = jnp.dot(q, k.T) * (1.0 / jnp.sqrt(d))
+    m_new = jnp.maximum(m, jnp.max(s, axis=1))
+    alpha = jnp.exp(m - m_new)
+    p = jnp.exp(s - m_new[:, None])
+    l_new = l * alpha + jnp.sum(p, axis=1)
+    acc_new = acc * alpha[:, None] + jnp.dot(p.astype(v.dtype), v)
 
-        # jnp.dot lowers to the MXU; k.T is a transpose view.
-        s = jnp.dot(q, k.T) * (1.0 / jnp.sqrt(D))
-        # jnp.max(..., axis=1) reduces each row; jnp.maximum is elementwise.
-        m_new = jnp.maximum(m, jnp.max(s, axis=1))
-        alpha = jnp.exp(m - m_new)
-        p = jnp.exp(s - m_new[:, None])
-        l = l * alpha + jnp.sum(p, axis=1)
-        # [:, None] broadcasts the row scale across the D columns.
-        acc = acc * alpha[:, None] + jnp.dot(p.astype(v.dtype), v)
-        m = m_new
+    m_ref[...] = m_new
+    l_ref[...] = l_new
+    acc_ref[...] = acc_new
 
-    # o_ref[...] = ... writes the output block back to HBM.
-    o_ref[...] = (acc / l[:, None]).astype(o_ref.dtype)
+    # Divide once after the last K/V tile and write the output block back to HBM.
+    @pl.when(j == num_k - 1)
+    def _epilogue():
+        o_ref[...] = (acc_new / l_new[:, None]).astype(o_ref.dtype)
 
-# pl.pallas_call launches the kernel. grid says how many programs run;
-# each BlockSpec maps a program index to an input/output block.
 def flash_attention(q, k, v, BQ=128, BK=128):
+    num_q, num_k, d = q.shape[0] // BQ, k.shape[0] // BK, q.shape[-1]
     return pl.pallas_call(
-        flash_kernel,
-        grid=(q.shape[0] // BQ,),
+        functools.partial(flash_kernel, num_k=num_k),
+        grid=(num_q, num_k),
         in_specs=[
-            pl.BlockSpec((BQ, q.shape[-1]), lambda i: (i, 0)),
-            pl.BlockSpec((q.shape[0] // BK, BK, k.shape[-1]), lambda i: (0, 0, 0)),
-            pl.BlockSpec((q.shape[0] // BK, BK, v.shape[-1]), lambda i: (0, 0, 0)),
+            pl.BlockSpec((BQ, d), lambda i, j: (i, 0)),
+            pl.BlockSpec((BK, d), lambda i, j: (j, 0)),
+            pl.BlockSpec((BK, d), lambda i, j: (j, 0)),
         ],
-        out_specs=pl.BlockSpec((BQ, v.shape[-1]), lambda i: (i, 0)),
-        out_shape=jax.ShapeDtypeStruct((q.shape[0], v.shape[-1]), q.dtype),
+        out_specs=pl.BlockSpec((BQ, d), lambda i, j: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((q.shape[0], d), q.dtype),
+        scratch_shapes=[
+            pltpu.VMEM((BQ,), jnp.float32),
+            pltpu.VMEM((BQ,), jnp.float32),
+            pltpu.VMEM((BQ, d), jnp.float32),
+        ],
     )(q, k, v)`,
     refs:
       '<p class="ill-refs"><a href="https://github.com/jax-ml/jax/tree/main/jax/experimental/pallas/ops/tpu/attention">Pallas TPU attention</a> · <a href="https://jax.readthedocs.io/en/latest/pallas/index.html">Pallas docs</a> · <a href="https://arxiv.org/abs/2308.14089">Pallas paper</a></p>',
@@ -452,15 +748,16 @@ def flash_attention(q, k, v, BQ=128, BK=128):
 # per_tile_quant is a helper: it returns (fp8_tile, scale) for each tile.
 q8, q_scale = per_tile_quant(q, axis=-1, dtype=tl.float8e4nv)
 k8, k_scale = per_tile_quant(k, axis=-1, dtype=tl.float8e4nv)
-v8, v_scale = per_tile_quant(v, axis=-1, dtype=tl.float8e4nv)
+# Quantize V along axis=0 (per head-dim column) so v_scale factors out of P @ V.
+v8, v_scale = per_tile_quant(v, axis=0, dtype=tl.float8e4nv)
 
 # The dot sees fp8 operands; the per-tile scales are applied afterwards.
 s = tl.dot(q8, tl.trans(k8)) * (q_scale[:, None] * k_scale[None, :]) * sm_scale
 m_new = tl.maximum(m_i, tl.max(s, 1))
 p = tl.exp(s - m_new[:, None])
 l_i = l_i * tl.exp(m_i - m_new) + tl.sum(p, 1)
-# Cast p down for the P @ V dot, then undo v_scale in fp32.
-acc = acc * tl.exp(m_i - m_new)[:, None] + tl.dot(p.to(tl.float8e4nv), v8) * v_scale
+# Cast p down for the P @ V dot, then undo per-column v_scale in fp32.
+acc = acc * tl.exp(m_i - m_new)[:, None] + tl.dot(p.to(tl.float8e4nv), v8) * v_scale[None, :]
 m_i = m_new`,
     refs:
       '<p class="ill-refs"><a href="https://arxiv.org/abs/2407.08608">FlashAttention-3</a> · <a href="https://github.com/Dao-AILab/flash-attention">FP8 kernels</a> · <a href="https://docs.nvidia.com/deeplearning/transformer-engine/">Transformer Engine</a></p>',
@@ -474,11 +771,11 @@ function attr(value: string): string {
 function buildKernelProse(): string[] {
   const intro =
     '<p>The equation is fixed; the kernel is a schedule. Each release moves the same online-softmax loop onto a different memory path and matrix unit. The snippets are representative sketches, not drop-in code — the links point at the production kernels.</p>' +
-    '<p class="kernel-note"><strong>Reading guide.</strong> B/H/N/D mean batch, heads, sequence length, and head dimension. BQ/BK and BLOCK_M/BLOCK_N are tile sizes. HBM is global memory; SMEM/LDS is per-SM shared memory; TMEM is Blackwell tensor memory; CMEM is TPU on-chip memory. MMA, WGMMA, tcgen05, MFMA, and MXU are matrix instructions or units. Strides are in elements, not bytes.</p>';
+    '<p class="kernel-note"><strong>Reading guide.</strong> B/H/N/D mean batch, heads, sequence length, and head dimension. BQ/BK and BLOCK_M/BLOCK_N are tile sizes. HBM is global memory; SMEM/LDS is per-SM shared memory; TMEM is Blackwell tensor memory; VMEM is TPU on-chip vector memory. MMA, WGMMA, tcgen05, MFMA, and MXU are matrix instructions or units. Strides are in elements, not bytes.</p>';
   const table =
     '<div class="kernel-table-wrap"><table class="kernel-table">' +
     '<thead><tr><th>Release</th><th>Year</th><th>Hardware</th><th>Schedule change</th></tr></thead><tbody>' +
-    '<tr><td>v1</td><td>2022</td><td>A100 · SM80</td><td>IO-aware tiling; recompute S/P instead of storing them.</td></tr>' +
+    '<tr><td>v1</td><td>2022</td><td>A100 · SM80</td><td>IO-aware tiling; keep S/P on chip in forward and recompute in backward.</td></tr>' +
     '<tr><td>v2</td><td>2023</td><td>A100 / H100</td><td>Better work partitioning; fewer non-matmul FLOPs; causal fast path.</td></tr>' +
     '<tr><td>v3</td><td>2024</td><td>H100 · SM90</td><td>Warp specialization, TMA, WGMMA, FP8.</td></tr>' +
     '<tr><td>v4</td><td>2025</td><td>B200 · SM100</td><td>tcgen05 MMA, Tensor Memory, 2-SM cooperation.</td></tr>' +
@@ -499,67 +796,121 @@ function buildKernelProse(): string[] {
   return [intro, table, ...blocks, more];
 }
 
-SECS.push({
-  id: "kernels",
-  title: "Kernel implementations: versions and hardware variants",
-  blurb:
-    "v1 through v4 keep the same online-softmax math and move it across memory hierarchies and matrix units. Below: a representative kernel for each path, from the PyTorch dispatch to Triton, CUTLASS on Hopper, tcgen05 on Blackwell, ROCm, Pallas on TPU, and the FP8 variant.",
-  h: 160,
-  prose: buildKernelProse(),
-});
-
-const VARIANTS: Array<{ title: string; color: string; detail: string }> = [
-  { title: "Causal", color: C.accent, detail: "Mask S where key > query. Whole tiles above the diagonal are skipped; diagonal tiles apply the mask before the online update." },
-  { title: "Sliding window", color: C.ok, detail: "Only K/V tiles within a window of the query tile are loaded. Traffic scales with the window, not the full sequence." },
-  { title: "Block-sparse", color: C.warn, detail: "Load only selected K/V blocks. The inner kernel is unchanged; the scheduler decides which blocks exist." },
-  { title: "GQA / MQA", color: C.purple, detail: "Several query heads share one K/V head. Reuse the K/V tile across query heads to cut bandwidth and increase arithmetic intensity." },
-  { title: "Varlen / paged", color: C.teal, detail: "Sequences are ragged or stored in blocks. The kernel reads per-sequence offsets and block tables; the tile loop stays the same." },
-  { title: "CUDA / CUTLASS", color: C.accent, detail: "CuTe layouts, TMA, WGMMA, and TMEM. This is the lowest-level and usually fastest path on NVIDIA GPUs." },
-  { title: "Triton / ROCm", color: C.ok, detail: "Triton expresses tiles in Python; AMD CDNA uses Composable Kernel or Triton. The matrix-core instructions differ." },
-  { title: "TPU / Pallas", color: C.purple, detail: "The compiler manages CMEM and DMA; the MXU is a systolic array. Block shapes and masks are explicit in Pallas." },
-  { title: "FP8 / FP4", color: C.warn, detail: "Quantize operands with per-block scales. Softmax and the running denominator stay in higher precision to protect accuracy." },
-  { title: "v1 → v4", color: C.teal, detail: "The math is fixed; the schedule evolves from IO-aware tiling to work partitioning, Hopper asynchrony, and Blackwell co-design." },
+const SECS: Sec[] = [
+  {
+    id: "memory",
+    title: "Hardware preliminary",
+    blurb:
+      "The CPU orchestrates; GPU programs stage tiles explicitly through SMEM and rely on caches; TPU programs hand tiles to the compiler, which schedules VMEM and the MXU. Unified memory removes explicit copies, but not HBM bandwidth.",
+    h: 590,
+  },
+  {
+    id: "definition",
+    title: "Attention as softmax(QK^T / √d)V",
+    blurb:
+      "Take one query Q, pair it with every key K and get those logits, then turn them into weights with a softmax, then pair each weight with its value V and sum.",
+    h: 516,
+  },
+  {
+    id: "naive",
+    title: "Naive implementation",
+    blurb:
+      "If implemented as above, a sequence of kernels will be launched and the N×N score and probability matrices will be materialized in HBM. The trace shows CPU launches, HBM reads/writes, compute-active time, and the memory and communication traffic bill.",
+    h: 504,
+  },
+  {
+    id: "fused",
+    title: "Fused attention: one kernel, no intermediates",
+    blurb:
+      "The same workload through PyTorch's fused SDPA. One kernel reads Q/K/V and writes O; S and P never exist as whole tensors. This is the memory-efficient SM75 path, not exactly FlashAttention, but very close.",
+    h: 454,
+  },
+  {
+    id: "tiling",
+    title: "FlashAttention: better scale up KV with online-softmax update",
+    blurb:
+      "Q meets the new K to form a logit s. That logit updates the running maximum m and running denominator ℓ, and produces the unnormalized weight p = exp(s − m). Next, the old accumulator Õ is rescaled by exp(m_old − m_new) and p·V is added; dividing by ℓ once after all K/V tiles produces O. Everything stays on chip in one kernel.",
+    h: 696,
+  },
+  {
+    id: "kernels",
+    title: "Kernel implementations: versions and hardware variants",
+    blurb:
+      "v1 through v4 keep the same online-softmax math and move it across memory hierarchies and matrix units. Below: a representative kernel for each path, from the PyTorch dispatch to Triton, CUTLASS on Hopper, tcgen05 on Blackwell, ROCm, Pallas on TPU, and the FP8 variant.",
+    h: 168,
+    prose: buildKernelProse(),
+  },
 ];
 
+/* ---------------------------------- scene --------------------------------- */
+
 const flash: SceneFactory = (host) => {
+  let dead = false;
+
+  // §1: Hardware preliminary
+  let arch: "gpu" | "tpu" = "gpu";
+  let archTween = 1;
+  let memAmbient = 0;
+
+  // §2: Attention by definition
   let attnStep = 1;
   let attnPlaying = false;
-  let activeQ = 0;
-  let attnPhaseT = 0;
-  let osDone = [false, false, false, false];
-  let attnRaf: number | null = null;
-  let attnLast = 0;
   let attnSingle = false;
-  let arch: "gpu" | "tpu" = "gpu";
+  let activeQ = 0;
+  let attnPhase = 0;
+  let osDone = [false, false, false, false];
+
+  // §3: Naive trace
   let naiveStep = 0;
+  let naiveFromMs = 0;
+  let naiveToMs = 0;
+  let naiveTween = 1;
   let naivePlaying = false;
-  let naiveTimer: number | null = null;
+  let naiveDwell = 0;
+
+  // §4: Fused trace ambient on-chip tile pulse
+  let fusedAmbient = 0;
+
+  // §5: FlashAttention online-softmax update
   let tileStep = 0;
   let tilePlaying = false;
-  let tileTimer: number | null = null;
-  let tileQ = 0;
-  const tileDone = [false, false, false, false];
-  let tilePhase = 0;
-  let tileRaf: number | null = null;
-  let tileLast = 0;
   let tileSingle = false;
-  let causal = false;
+  let tileQ = 0;
+  let tilePhase = 0;
+  let tileDone = [false, false, false, false];
+
+  // §6: Kernels ambient evolution bead
+  let kernelAmbient = 0;
+
+  // Current draw context
+  let currentControls: SvgControls | null = null;
+  let currentSecIdx = 0;
+  const mid = (suffix: "a" | "t" | "d" | "g" | "w" | "p" | "b"): string =>
+    "url(#fa-s" + currentSecIdx + "-arw-" + suffix + ")";
+  const cardFill = (): string => "url(#fa-s" + currentSecIdx + "-card)";
+  const glowUrl = (): string => "url(#fa-s" + currentSecIdx + "-glow)";
 
   const root = document.createElement("div");
   root.className = "ill";
 
-  const secEls: Array<{ svg: SVGSVGElement; art: SVGGElement; controls: SvgControls; ctl: HTMLElement; section: HTMLElement }> = [];
+  const secEls: Array<{
+    section: HTMLElement;
+    svg: SVGSVGElement;
+    art: SVGGElement;
+    controls: SvgControls;
+  }> = [];
+
   SECS.forEach((sec, secIndex) => {
     const section = document.createElement("section");
     section.className = "ill-sec";
     section.id = "ill-" + sec.id;
-    const head = document.createElement("div");
-    head.className = "ill-sec-head";
+    const headEl = document.createElement("div");
+    headEl.className = "ill-sec-head";
     const h2 = document.createElement("h2");
     h2.textContent = secIndex + 1 + " · " + sec.title;
-    const ctl = document.createElement("div");
-    ctl.className = "ill-sec-ctl";
-    head.append(h2, ctl);
+    const secCtl = document.createElement("div");
+    secCtl.className = "ill-sec-ctl";
+    headEl.append(h2, secCtl);
     const blurb = document.createElement("p");
     blurb.className = "ill-sec-blurb";
     blurb.textContent = sec.blurb;
@@ -571,11 +922,12 @@ const flash: SceneFactory = (host) => {
       role: isStatic ? "img" : "group",
       "aria-label": sec.title,
     });
+    const defs = makeDefs(secIndex);
     const art = s("g", { class: "ill-art" });
-    svg.appendChild(art);
+    svg.append(defs, art);
     const controls = attachSvgControls(svg, art);
     fig.appendChild(svg);
-    section.append(head, blurb, fig);
+    section.append(headEl, blurb, fig);
     if (sec.prose) {
       const proseEl = document.createElement("div");
       proseEl.className = "ill-prose";
@@ -586,330 +938,566 @@ const flash: SceneFactory = (host) => {
       section.appendChild(proseEl);
     }
     root.appendChild(section);
-    secEls.push({ svg, art, controls, ctl, section });
+    secEls.push({ section, svg, art, controls });
   });
   host.appendChild(root);
 
-  const visible = new Set<number>();
+  /* --------------------- unified rAF + visibility driver -------------------- */
+
+  const visibleSections = new Set<number>();
+  let hasIO = false;
   let io: IntersectionObserver | null = null;
-  if ("IntersectionObserver" in window) {
+  let rafId: number | null = null;
+  let lastNow = 0;
+
+  function isVisible(idx: number): boolean {
+    return !hasIO || visibleSections.has(idx);
+  }
+
+  function naiveStepMs(step: number): number {
+    return step <= 0 ? 0 : NAIVE_TRACE.steps[step - 1].gpu[1];
+  }
+
+  function sectionNeedsFrame(idx: number): boolean {
+    switch (idx) {
+      case 0:
+        return archTween < 1 || !prefersReducedMotion();
+      case 1:
+        return attnPlaying;
+      case 2:
+        return naivePlaying || naiveTween < 1;
+      case 3:
+        return !prefersReducedMotion();
+      case 4:
+        return tilePlaying;
+      case 5:
+        return !prefersReducedMotion();
+      default:
+        return false;
+    }
+  }
+
+  function anyVisibleActive(): boolean {
+    for (let i = 0; i < secEls.length; i++) {
+      if (isVisible(i) && sectionNeedsFrame(i)) return true;
+    }
+    return false;
+  }
+
+  function ensureLoop(): void {
+    if (dead || rafId !== null) return;
+    if (!anyVisibleActive()) return;
+    lastNow = performance.now();
+    rafId = window.requestAnimationFrame(tickAll);
+  }
+
+  function tickAll(now: number): void {
+    rafId = null;
+    if (dead) return;
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
+    lastNow = now;
+    const dirty: number[] = [];
+
+    // §1: Hardware preliminary crossfade + calm ambient HBM/on-chip beads
+    if (archTween < 1) {
+      archTween = isVisible(0) ? Math.min(1, archTween + dt / MOTION.seconds(0.42)) : 1;
+      dirty.push(0);
+    }
+    if (isVisible(0) && !prefersReducedMotion()) {
+      memAmbient = (memAmbient + dt / 2.8) % 1;
+      if (!dirty.includes(0)) dirty.push(0);
+    }
+
+    // §2: Attention by definition
+    if (isVisible(1) && attnPlaying) {
+      const duration = MOTION.seconds(attnStep === 1 ? 1.15 : attnStep === 2 ? 1.25 : 1.35);
+      attnPhase += dt / duration;
+      if (attnPhase >= 1) {
+        if (attnSingle) {
+          attnPhase = 1;
+          if (attnStep === 3) osDone[activeQ] = true;
+          attnSingle = false;
+          attnPlaying = false;
+        } else if (attnStep < 3) {
+          attnStep += 1;
+          attnPhase = 0;
+        } else {
+          osDone[activeQ] = true;
+          activeQ = (activeQ + 1) % 4;
+          attnStep = 1;
+          attnPhase = 0;
+        }
+      }
+      dirty.push(1);
+    }
+
+    // §3: Naive trace playhead sweep + calm dwell
+    if (naiveTween < 1 || (isVisible(2) && naivePlaying)) {
+      if (!isVisible(2)) {
+        naiveTween = 1;
+        naiveFromMs = naiveToMs;
+        dirty.push(2);
+      } else {
+        if (naiveTween < 1) {
+          naiveTween = Math.min(1, naiveTween + dt / MOTION.seconds(0.75));
+          if (naiveTween >= 1) naiveFromMs = naiveToMs;
+        } else if (naivePlaying) {
+          naiveDwell += dt;
+          if (naiveDwell >= MOTION.seconds(0.38)) {
+            naiveDwell = 0;
+            if (naiveStep < 4) {
+              naiveFromMs = naiveStepMs(naiveStep);
+              naiveStep += 1;
+              naiveToMs = naiveStepMs(naiveStep);
+              naiveTween = 0;
+            } else {
+              naivePlaying = false;
+            }
+          }
+        }
+        dirty.push(2);
+      }
+    }
+
+    // §4: Fused trace ambient on-chip tiling pulse
+    if (isVisible(3) && !prefersReducedMotion()) {
+      fusedAmbient = (fusedAmbient + dt / 3.4) % 1;
+      dirty.push(3);
+    }
+
+    // §5: FlashAttention online-softmax update
+    if (isVisible(4) && tilePlaying) {
+      const dur = MOTION.seconds(tileStep === 1 ? 1.15 : tileStep === 2 ? 1.3 : 1.45);
+      tilePhase = Math.min(1, tilePhase + dt / dur);
+      if (tilePhase >= 1) {
+        tilePhase = 1;
+        if (tileStep >= 3) tileDone[tileQ] = true;
+        if (tileSingle) {
+          tileSingle = false;
+          tilePlaying = false;
+        } else if (tileStep < 3) {
+          tileStep += 1;
+          tilePhase = 0;
+        } else {
+          tileDone[tileQ] = true;
+          if (tileQ < 3) {
+            tileQ += 1;
+            tileStep = 1;
+            tilePhase = 0;
+          } else {
+            tilePlaying = false;
+          }
+        }
+      }
+      dirty.push(4);
+    }
+
+    // §6: Kernels ambient evolution bead
+    if (isVisible(5) && !prefersReducedMotion()) {
+      kernelAmbient = (kernelAmbient + dt / 4.2) % 1;
+      dirty.push(5);
+    }
+
+    for (const idx of dirty) renderSection(idx);
+    if (anyVisibleActive()) {
+      rafId = window.requestAnimationFrame(tickAll);
+    }
+  }
+
+  if (typeof window !== "undefined" && "IntersectionObserver" in window) {
     io = new IntersectionObserver(
       (entries) => {
+        hasIO = true;
         for (const entry of entries) {
           const idx = secEls.findIndex((x) => x.section === entry.target);
           if (idx < 0) continue;
-          if (entry.isIntersecting) visible.add(idx);
-          else visible.delete(idx);
-
-          // Do not burn frames on a scene the reader cannot see.
-          if (idx === 1 && entry.isIntersecting && attnPlaying && attnRaf === null) {
-            attnLast = performance.now();
-            attnRaf = window.requestAnimationFrame(attnTick);
-          } else if (idx === 1 && !entry.isIntersecting && attnRaf !== null) {
-            window.cancelAnimationFrame(attnRaf);
-            attnRaf = null;
-          }
-          if (idx === 4 && entry.isIntersecting && tilePlaying && tileRaf === null) {
-            tileLast = performance.now();
-            tileRaf = window.requestAnimationFrame(tickTile);
-          } else if (idx === 4 && !entry.isIntersecting && tileRaf !== null) {
-            window.cancelAnimationFrame(tileRaf);
-            tileRaf = null;
-          }
+          if (entry.isIntersecting) visibleSections.add(idx);
+          else visibleSections.delete(idx);
         }
+        if (anyVisibleActive()) ensureLoop();
       },
       { rootMargin: "160px 0px" },
     );
     for (const { section } of secEls) io.observe(section);
   }
 
-  const draws = [drawMemory, drawDefinition, drawNaive, drawFused, drawTiling, drawKernels];
+  /* --------------------------- shared draw helpers -------------------------- */
 
-  function renderSection(i: number): void {
-    const { art, controls } = secEls[i];
-    // Controls live in a sibling <g> that is never cleared. Keeping the same
-    // nodes is what makes taps reliable on mobile while the art animates.
-    currentControls = controls;
-    controls.beginFrame();
-    while (art.firstChild) art.removeChild(art.firstChild);
-    currentArt = art;
-    draws[i](art);
-    controls.endFrame();
-    currentArt = null;
-    currentControls = null;
+  function svgBtn(
+    _art: SVGElement,
+    x: number,
+    y: number,
+    w: number,
+    label: string,
+    onClick: () => void,
+    on = true,
+    opts?: SvgButtonOpts,
+  ): void {
+    currentControls?.button(x, y, w, label, onClick, on, opts);
   }
 
-  function render(): void {
-    for (let i = 0; i < secEls.length; i++) renderSection(i);
+  function panelCard(
+    art: SVGElement,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    label: string,
+    color: string,
+    o: { stroke?: string; strokeOpacity?: number; strokeWidth?: number; labelX?: number } = {},
+  ): void {
+    art.appendChild(
+      s("rect", {
+        x,
+        y,
+        width: w,
+        height: h,
+        rx: 10,
+        fill: cardFill(),
+        stroke: o.stroke ?? C.line,
+        "stroke-opacity": o.strokeOpacity ?? 1,
+        "stroke-width": o.strokeWidth ?? 1,
+      }),
+    );
+    if (label) {
+      addTxt(art, o.labelX ?? x + 14, y + 19, label, { size: 10, weight: 600, fill: color });
+    }
+  }
+
+  function stagePill(
+    art: SVGElement,
+    x: number,
+    y: number,
+    w: number,
+    label: string,
+    active: boolean,
+    done: boolean,
+    color: string,
+  ): void {
+    art.appendChild(
+      s("rect", {
+        x,
+        y,
+        width: w,
+        height: 22,
+        rx: 11,
+        fill: active ? color : done ? color : C.panel2,
+        "fill-opacity": active ? 0.2 : done ? 0.08 : 0.6,
+        stroke: active ? color : done ? color : C.line,
+        "stroke-opacity": active ? 0.9 : done ? 0.35 : 0.8,
+        "stroke-width": active ? 1.3 : 1,
+      }),
+    );
+    addTxt(art, x + w / 2, y + 14.5, label, {
+      anchor: "middle",
+      size: 8.5,
+      weight: active ? 700 : 500,
+      fill: active ? C.fg : done ? color : C.dim,
+      mono: true,
+    });
   }
 
   /* ------------------------------ section 1 ------------------------------ */
 
-  function drawMatrix(
-    art: SVGGElement,
-    x: number,
-    y: number,
-    rows: number,
-    cols: number,
-    cell: number,
-    values: number[][],
-    color: string,
-    active: boolean,
-    showValues: boolean,
-  ): void {
-    for (let i = 0; i < rows; i++) {
-      for (let j = 0; j < cols; j++) {
-        const v = values[i]?.[j] ?? 0;
-        const m = Math.min(1, Math.abs(v));
-        const fill = active ? color : C.panel2;
+  function selectArch(next: "gpu" | "tpu"): void {
+    if (arch === next) return;
+    arch = next;
+    archTween = 0;
+    renderSection(0);
+    ensureLoop();
+  }
+
+  function drawMemory(art: SVGGElement): void {
+    const gpuOn = arch === "gpu";
+    const tpuOn = arch === "tpu";
+    const e = easeOutCubic(archTween);
+    const gpuMix = gpuOn ? e : 1 - e;
+    const tpuMix = 1 - gpuMix;
+    const reduced = prefersReducedMotion();
+
+    // Host control plane.
+    panelCard(art, 20, 12, 680, 56, "CPU host", C.fg);
+    addTxt(art, 686, 31, "control plane", { size: 8.5, fill: C.dim, anchor: "end" });
+    addTxt(art, 34, 52, "launches kernels · schedules DMA · owns page tables / coherence", { size: 9, fill: C.dim });
+
+    // Host -> Accelerator links.
+    quadPath(
+      art,
+      { x: 185, y: 68 },
+      { x: 185, y: 84 },
+      { x: 185, y: 98 },
+      {
+        stroke: gpuMix > 0.5 ? C.accent : C.dim,
+        opacity: lerp(0.35, 0.85, gpuMix),
+        width: lerp(1.1, 1.5, gpuMix),
+        markerEnd: gpuMix > 0.5 ? mid("a") : mid("d"),
+      },
+    );
+    quadPath(
+      art,
+      { x: 535, y: 68 },
+      { x: 535, y: 84 },
+      { x: 535, y: 98 },
+      {
+        stroke: tpuMix > 0.5 ? C.purple : C.dim,
+        opacity: lerp(0.35, 0.85, tpuMix),
+        width: lerp(1.1, 1.5, tpuMix),
+        markerEnd: tpuMix > 0.5 ? mid("p") : mid("d"),
+      },
+    );
+    addTxt(art, 195, 87, "launch / DMA", { size: 8.5, fill: gpuMix > 0.5 ? C.fg : C.dim, opacity: lerp(0.55, 1, gpuMix) });
+    addTxt(art, 545, 87, "launch / DMA", { size: 8.5, fill: tpuMix > 0.5 ? C.fg : C.dim, opacity: lerp(0.55, 1, tpuMix) });
+
+    const tierBox = (
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      title: string,
+      sub: string,
+      tag: string,
+      color: string,
+      mix: number,
+    ): void => {
+      art.appendChild(
+        s("rect", {
+          x,
+          y,
+          width: w,
+          height: h,
+          rx: 7,
+          fill: C.panel2,
+          "fill-opacity": lerp(0.4, 0.82, mix),
+          stroke: color,
+          "stroke-opacity": lerp(0.22, 0.72, mix),
+          "stroke-width": lerp(1, 1.25, mix),
+        }),
+      );
+      if (mix > 0.05) {
         art.appendChild(
           s("rect", {
-            x: x + j * cell,
-            y: y + i * cell,
-            width: cell - 2,
-            height: cell - 2,
-            rx: 2,
-            fill,
-            "fill-opacity": active ? 0.12 + 0.55 * m : 0.5,
-            stroke: active ? color : C.line,
-            "stroke-opacity": active ? 0.7 : 0.5,
+            x,
+            y,
+            width: w,
+            height: h,
+            rx: 7,
+            fill: color,
+            "fill-opacity": 0.06 * mix,
           }),
         );
-        if (showValues) {
-          art.appendChild(txt(x + j * cell + 5, y + i * cell + 12, v.toFixed(1), { size: 6.5, mono: true, fill: active ? C.fg : C.dim }));
-        }
       }
-    }
-  }
-
-  function drawDefinition(art: SVGGElement): void {
-    art.appendChild(marker("arw-def", C.dim));
-    const qx = 30;
-    const qw = 70;
-    const ky = 70;
-    const kw = 70;
-    const sy = 150;
-    const wy = 232;
-    const vy = 310;
-    const qys = [80, 130, 180, 230];
-    const kxs = [180, 275, 370, 465];
-    const phase = Math.min(1, Math.max(0, attnPhaseT));
-    const ease = MOTION.ease(phase);
-    const qCenter = { x: qx + qw / 2, y: qys[activeQ] + 15 };
-    const oY = qys[activeQ] + 15;
-    const clamp01 = (v: number): number => Math.min(1, Math.max(0, v));
-
-    txt(20, 24, "one Q  →  every K  →  softmax  →  every V  →  one O", { size: 10, weight: 700, fill: C.fg });
-    txt(20, 40, "each Q loops over the K/V tokens; the animation runs the loop for you", { size: 8.5, fill: C.dim });
-
-    txt(qx, 58, "Q loop", { size: 9, weight: 700, fill: C.dim });
-    qys.forEach((y, i) => {
-      const active = i === activeQ;
-      art.appendChild(s("rect", { x: qx, y, width: qw, height: 30, rx: 6, fill: active ? C.accent : C.panel2, "fill-opacity": active ? 0.18 : 0.55, stroke: active ? C.accent : C.line, "stroke-width": active ? 1.6 : 1 }));
-      txt(qx + qw / 2, y + 19, "Q", { anchor: "middle", size: 11, weight: 700, fill: active ? C.fg : C.dim, mono: true });
-    });
-    txt(qx, 272, "one Q at a time", { size: 8.5, fill: C.dim });
-
-    txt(180, 58, "K loop · every key", { size: 9, weight: 700, fill: C.dim });
-    txt(180, 296, "V loop · every value", { size: 9, weight: 700, fill: C.dim });
-
-    const chip = (cx: number, cy: number, label: string, color: string, opacity: number, w = 32, h = 20): void => {
-      if (opacity <= 0.02) return;
-      art.appendChild(s("rect", { x: cx - w / 2, y: cy - h / 2, width: w, height: h, rx: 5, fill: color, "fill-opacity": 0.08 + 0.16 * opacity, stroke: color, "stroke-opacity": 0.6 * opacity }));
-      txt(cx, cy + 3.5, label, { anchor: "middle", size: 7.5, fill: color, mono: true });
+      addTxt(art, x + 12, y + 16, title, {
+        size: 10,
+        weight: 700,
+        fill: mix > 0.45 ? color : C.dim,
+        opacity: lerp(0.6, 1, mix),
+      });
+      if (tag) {
+        addTxt(art, x + w - 12, y + 16, tag, { size: 8.2, fill: C.dim, anchor: "end", opacity: lerp(0.45, 0.9, mix) });
+      }
+      addTxt(art, x + 12, y + h - 7, sub, {
+        size: 8.5,
+        fill: mix > 0.45 ? C.fg : C.dim,
+        mono: true,
+        opacity: lerp(0.5, 0.9, mix),
+      });
     };
 
-    kxs.forEach((x, i) => {
-      const target = { x: x + kw / 2, y: sy };
+    const bidirLink = (
+      xDown: number,
+      xUp: number,
+      yTop: number,
+      yBot: number,
+      color: string,
+      mKey: "a" | "p" | "t",
+      label: string,
+      mix: number,
+      phaseOffset: number,
+    ): void => {
+      const active = mix > 0.35;
+      const stroke = active ? color : C.dim;
+      const mUrl = active ? mid(mKey) : mid("d");
+      const tDown = !reduced && active ? (memAmbient + phaseOffset) % 1 : undefined;
+      const tUp = !reduced && active ? (memAmbient + phaseOffset + 0.5) % 1 : undefined;
+      quadPath(
+        art,
+        { x: xDown, y: yTop },
+        { x: xDown, y: (yTop + yBot) / 2 },
+        { x: xDown, y: yBot },
+        { stroke, width: lerp(1, 1.4, mix), opacity: lerp(0.28, 0.85, mix), markerEnd: mUrl, beadT: tDown, beadR: 2.6 },
+      );
+      quadPath(
+        art,
+        { x: xUp, y: yBot },
+        { x: xUp, y: (yTop + yBot) / 2 },
+        { x: xUp, y: yTop },
+        { stroke, width: lerp(1, 1.4, mix), opacity: lerp(0.28, 0.85, mix), markerEnd: mUrl, beadT: tUp, beadR: 2.6 },
+      );
+      addTxt(art, xUp + 12, (yTop + yBot) / 2 + 3, label, {
+        size: 8.2,
+        fill: active ? color : C.dim,
+        mono: true,
+        opacity: lerp(0.45, 0.95, mix),
+      });
+    };
 
-      // K and V tokens.
-      art.appendChild(s("rect", { x, y: ky, width: kw, height: 30, rx: 6, fill: attnStep >= 1 ? C.ok : C.panel2, "fill-opacity": attnStep >= 1 ? 0.16 : 0.55, stroke: attnStep >= 1 ? C.ok : C.line }));
-      txt(x + kw / 2, ky + 19, "K", { anchor: "middle", size: 11, weight: 700, fill: attnStep >= 1 ? C.fg : C.dim, mono: true });
-      const vOn = attnStep >= 3;
-      art.appendChild(s("rect", { x, y: vy, width: kw, height: 30, rx: 6, fill: vOn ? C.purple : C.panel2, "fill-opacity": vOn ? 0.16 : 0.55, stroke: vOn ? C.purple : C.line }));
-      txt(x + kw / 2, vy + 19, "V", { anchor: "middle", size: 11, weight: 700, fill: vOn ? C.fg : C.dim, mono: true });
-
-      // Step 1: all Q/K pairs merge in one pass.
-      if (attnStep === 1 && phase > 0 && phase < 0.9) {
-        const qp = { x: qCenter.x + (target.x - qCenter.x) * ease, y: qCenter.y + (target.y - qCenter.y) * ease };
-        const kp = { x: target.x, y: ky + 15 + (target.y - (ky + 15)) * ease };
-        chip(qp.x, qp.y, "Q", C.accent, 0.95);
-        chip(kp.x, kp.y, "K", C.ok, 0.95);
-      }
-      if (attnStep === 1 && phase > 0.68) {
-        chip(target.x, target.y, "logit", C.warn, 1, 44, 20);
-      }
-
-      // Step 2: logits flow into a denominator, then normalize into weights.
-      if (attnStep === 2 && phase < 0.52) {
-        const mt = clamp01(phase / 0.52);
-        const me = 1 - Math.pow(1 - mt, 3);
-        chip(target.x + (360 - target.x) * me, sy + (190 - sy) * me, "logit", C.warn, 1, 44, 20);
-      }
-      if (attnStep >= 2) {
-        const grow = attnStep === 2 ? clamp01((phase - 0.42) / 0.58) : 1;
-        const widths = [28, 48, 58, 36];
-        const bw = Math.max(3, widths[i] * grow);
-        art.appendChild(s("rect", { x: target.x - bw / 2, y: wy, width: bw, height: 10, rx: 5, fill: C.ok, "fill-opacity": 0.75, stroke: C.ok, "stroke-opacity": 0.8 }));
-      }
-
-      // Step 3: each weight merges with its V, then the weighted values flow into O.
-      if (attnStep >= 3) {
-        const merge = clamp01(phase / 0.45);
-        const me = 1 - Math.pow(1 - merge, 3);
-        const vx = x + kw / 2;
-        if (merge < 0.98) {
-          chip(vx, wy + 10 + (vy + 15 - (wy + 10)) * me, "w", C.ok, 1, 22, 16);
-        }
-        const wvOp = clamp01((merge - 0.55) / 0.2) * (1 - clamp01((phase - 0.48) / 0.2));
-        if (wvOp > 0.02) {
-          chip(vx, vy + 15, "w·V", C.purple, wvOp, 34, 16);
-        }
-        const flow = clamp01((phase - 0.45 - i * 0.05) / 0.5);
-        if (flow > 0 && flow < 1) {
-          chip(vx + (640 - vx) * flow, vy + 15 + (oY - (vy + 15)) * flow, "w·V", C.purple, 1 - flow, 34, 16);
-        }
-      }
+    // GPU hierarchy card.
+    panelCard(art, 20, 102, 330, 244, "", C.accent, {
+      stroke: C.accent,
+      strokeOpacity: lerp(0.2, 0.72, gpuMix),
+      strokeWidth: lerp(1, 1.5, gpuMix),
     });
-
-    // Step 2 denominator.
-    if (attnStep === 2) {
-      const op = clamp01((phase - 0.2) / 0.25);
-      chip(360, 190, "Σ", C.teal, op, 44, 24);
-      if (op > 0.2) txt(360, 214, "denominator", { anchor: "middle", size: 7.5, fill: C.teal });
-    } else if (attnStep === 1) {
-      txt(170, sy - 5, "logits", { size: 8.5, fill: C.warn, anchor: "end" });
+    if (gpuMix > 0.04) {
+      art.appendChild(
+        s("rect", { x: 30, y: 102, width: 310, height: 2.5, rx: 1.25, fill: C.accent, "fill-opacity": 0.85 * gpuMix }),
+      );
     }
-    if ((attnStep === 2 && clamp01((phase - 0.42) / 0.58) > 0) || attnStep >= 3) {
-      txt(170, wy + 8, "weights", { size: 8.5, fill: C.ok, anchor: "end" });
+    addTxt(art, 34, 124, "GPU · H100-class", {
+      size: 11.5,
+      weight: 700,
+      fill: gpuMix > 0.45 ? C.accent : C.dim,
+      opacity: lerp(0.6, 1, gpuMix),
+    });
+    addTxt(art, 336, 123, gpuOn ? "selected" : "compare", {
+      size: 8.5,
+      fill: gpuOn ? C.accent : C.dim,
+      anchor: "end",
+      mono: true,
+    });
+    tierBox(36, 136, 298, 42, "HBM3", "80 GB · 3.35 TB/s", "off-chip", C.accent, gpuMix);
+    bidirLink(172, 198, 178, 198, C.accent, "a", "3.35 TB/s", gpuMix, 0);
+    tierBox(78, 198, 214, 38, "L2 cache", "50 MB · shared by SMs", "", C.teal, gpuMix);
+    bidirLink(172, 198, 236, 256, C.teal, "t", "on-chip", gpuMix, 0.25);
+
+    art.appendChild(
+      s("rect", {
+        x: 36,
+        y: 256,
+        width: 298,
+        height: 78,
+        rx: 8,
+        fill: C.panel2,
+        "fill-opacity": lerp(0.35, 0.78, gpuMix),
+        stroke: C.accent,
+        "stroke-opacity": lerp(0.2, 0.65, gpuMix),
+      }),
+    );
+    addTxt(art, 48, 274, "SM · streaming multiprocessor", { size: 9.5, weight: 700, fill: gpuMix > 0.45 ? C.fg : C.dim });
+    addTxt(art, 48, 291, "SMEM 228 KB · tensor cores", { size: 8.5, fill: gpuMix > 0.45 ? C.accent : C.dim, mono: true });
+    addTxt(art, 48, 308, "explicit tiling through SMEM", { size: 8.5, fill: gpuMix > 0.45 ? C.fg : C.dim, opacity: lerp(0.55, 1, gpuMix) });
+    addTxt(art, 48, 324, "caches help; tiling decides", { size: 8.5, fill: gpuMix > 0.45 ? C.warn : C.dim });
+
+    // TPU hierarchy card.
+    panelCard(art, 370, 102, 330, 244, "", C.purple, {
+      stroke: C.purple,
+      strokeOpacity: lerp(0.2, 0.72, tpuMix),
+      strokeWidth: lerp(1, 1.5, tpuMix),
+    });
+    if (tpuMix > 0.04) {
+      art.appendChild(
+        s("rect", { x: 380, y: 102, width: 310, height: 2.5, rx: 1.25, fill: C.purple, "fill-opacity": 0.85 * tpuMix }),
+      );
     }
-
-    txt(590, 58, "O loop · one per Q", { size: 9, weight: 700, fill: C.dim });
-    qys.forEach((y, i) => {
-      const active = i === activeQ;
-      const done = osDone[i];
-      const lit = done || (active && attnStep >= 3);
-      art.appendChild(s("rect", { x: 590, y, width: 100, height: 30, rx: 6, fill: lit ? C.purple : C.panel2, "fill-opacity": lit ? (done ? 0.22 : 0.12 + 0.1 * phase) : 0.55, stroke: lit ? C.purple : C.line, "stroke-width": active ? 1.5 : 1 }));
-      txt(640, y + 19, "O", { anchor: "middle", size: 11, weight: 700, fill: lit ? C.fg : C.dim, mono: true });
+    addTxt(art, 384, 124, "TPU · v5p-class", {
+      size: 11.5,
+      weight: 700,
+      fill: tpuMix > 0.45 ? C.purple : C.dim,
+      opacity: lerp(0.6, 1, tpuMix),
     });
-    txt(590, 272, "one O per Q", { size: 8.5, fill: C.dim });
-
-    const stage = [
-      "",
-      "1 · Merge the active Q with every K at once; each pair becomes a logit.",
-      "2 · Merge the logits into the softmax denominator; normalize them into weights.",
-      "3 · Merge each weight with its V; sum the weighted values into O. Then the next Q begins.",
-    ][attnStep];
-    txt(20, 424, stage, { size: 10, fill: C.fg });
-
-    svgBtn(art, 20, 446, 82, "▶ Step", () => { stepAttn(); });
-    svgBtn(art, 110, 446, 92, attnPlaying ? "⏸ Pause" : "▶ Run", () => { toggleAttn(); });
-    svgBtn(art, 210, 446, 80, "↺ Reset", () => { resetAttn(); });
-    txt(305, 464, "step " + attnStep + " / 3", { size: 9.5, fill: C.dim, mono: true });
-    txt(20, 492, "The inner loop is over K/V; the outer loop is over Q.", { size: 9, fill: C.dim });
-  }
-
-  function softmaxRows(values: number[][]): number[][] {
-    return values.map((row) => {
-      const m = Math.max(...row);
-      const e = row.map((v) => Math.exp(v - m));
-      const sum = e.reduce((a, b) => a + b, 0);
-      return e.map((v) => v / sum);
+    addTxt(art, 686, 123, tpuOn ? "selected" : "compare", {
+      size: 8.5,
+      fill: tpuOn ? C.purple : C.dim,
+      anchor: "end",
+      mono: true,
     });
-  }
+    tierBox(386, 136, 298, 42, "HBM", "95 GB · 2.76 TB/s", "off-chip", C.purple, tpuMix);
+    bidirLink(522, 548, 178, 198, C.purple, "p", "2.76 TB/s", tpuMix, 0);
+    tierBox(428, 198, 214, 38, "VMEM", "compiler-managed SRAM", "", C.teal, tpuMix);
+    bidirLink(522, 548, 236, 256, C.teal, "t", "on-chip", tpuMix, 0.25);
 
-  function outputVals(): number[][] {
-    const p = softmaxRows(SCORES);
-    return p.map((row) => {
-      const out: number[] = [];
-      for (let j = 0; j < D; j++) {
-        let sum = 0;
-        for (let k = 0; k < N; k++) sum += row[k] * VALUES[k][j];
-        out.push(sum);
-      }
-      return out;
+    art.appendChild(
+      s("rect", {
+        x: 386,
+        y: 256,
+        width: 298,
+        height: 78,
+        rx: 8,
+        fill: C.panel2,
+        "fill-opacity": lerp(0.35, 0.78, tpuMix),
+        stroke: C.purple,
+        "stroke-opacity": lerp(0.2, 0.65, tpuMix),
+      }),
+    );
+    addTxt(art, 398, 274, "MXU + vector unit", { size: 9.5, weight: 700, fill: tpuMix > 0.45 ? C.fg : C.dim });
+    addTxt(art, 398, 291, "systolic array · vector softmax", { size: 8.5, fill: tpuMix > 0.45 ? C.purple : C.dim, mono: true });
+    addTxt(art, 398, 308, "compiler-scheduled DMA", { size: 8.5, fill: tpuMix > 0.45 ? C.fg : C.dim, opacity: lerp(0.55, 1, tpuMix) });
+    addTxt(art, 398, 324, "block shapes, not caches", { size: 8.5, fill: tpuMix > 0.45 ? C.warn : C.dim });
+
+    // Bandwidth ladder: transfer bandwidth, not compute throughput.
+    panelCard(art, 20, 358, 680, 96, "bandwidth ladder · H100-class · approximate", C.teal, {
+      stroke: C.teal,
+      strokeOpacity: 0.42,
     });
+    addTxt(art, 686, 377, "TB/s transfer · compute FLOP/s is separate", { size: 8.2, fill: C.dim, anchor: "end" });
+    const bwRows = [
+      { label: "HBM", value: "3.35 TB/s", frac: 3.35 / 30, color: C.accent },
+      { label: "L2 / on-chip path", value: "~10 TB/s", frac: 10 / 30, color: C.teal },
+      { label: "SMEM → RF", value: "~30 TB/s agg.", frac: 1, color: C.ok },
+    ];
+    bwRows.forEach((row, i) => {
+      const y = 390 + i * 19;
+      addTxt(art, 34, y + 8, row.label, { size: 8.5, fill: C.dim });
+      art.appendChild(s("rect", { x: 162, y, width: 390, height: 9, rx: 4.5, fill: C.panel2, stroke: C.line }));
+      art.appendChild(
+        s("rect", {
+          x: 162,
+          y,
+          width: Math.max(4, 390 * row.frac),
+          height: 9,
+          rx: 4.5,
+          fill: row.color,
+          "fill-opacity": lerp(0.62, 0.9, gpuMix),
+        }),
+      );
+      addTxt(art, 566, y + 8, row.value, { size: 8.5, fill: row.color, mono: true });
+    });
+
+    // Unified memory card.
+    panelCard(art, 20, 466, 680, 68, "Unified memory · the case", C.teal, { stroke: C.teal, strokeOpacity: 0.42 });
+    addTxt(art, 34, 502, "CPU and accelerator share one address space; no explicit H2D / D2H copies.", { size: 9, fill: C.fg });
+    addTxt(art, 34, 520, "Still HBM-bound — coherence and capacity are the trade-offs.", { size: 9, fill: C.warn });
+
+    // Controls.
+    svgBtn(art, 20, 548, 90, gpuOn ? "✓ GPU" : "GPU", () => { selectArch("gpu"); }, true, { pressed: gpuOn });
+    svgBtn(art, 118, 548, 90, tpuOn ? "✓ TPU" : "TPU", () => { selectArch("tpu"); }, true, { pressed: tpuOn });
+    addTxt(art, 222, 565, "toggle target: architectures and scheduling differ", { size: 8.8, fill: C.dim });
   }
 
-  function renderDefinition(): void {
-    renderSection(1);
-  }
+  /* ------------------------------ section 2 ------------------------------ */
 
   function stopAttn(): void {
     attnPlaying = false;
-    if (attnRaf !== null) {
-      window.cancelAnimationFrame(attnRaf);
-      attnRaf = null;
-    }
+    attnSingle = false;
   }
 
-  function startAttn(single = false): void {
-    if (attnRaf !== null) {
-      window.cancelAnimationFrame(attnRaf);
-      attnRaf = null;
-    }
+  function startAttn(single: boolean): void {
     attnPlaying = true;
     attnSingle = single;
-    attnLast = performance.now();
-    renderDefinition();
-    attnRaf = window.requestAnimationFrame(attnTick);
-  }
-
-  function attnTick(now: number): void {
-    attnRaf = null;
-    if (!attnPlaying) return;
-    const dt = Math.min(0.05, (now - attnLast) / 1000);
-    attnLast = now;
-    const duration = MOTION.seconds(attnStep === 1 ? 1.15 : attnStep === 2 ? 1.25 : 1.35);
-    attnPhaseT += dt / duration;
-
-    if (attnPhaseT >= 1) {
-      attnPhaseT = 0;
-      if (attnStep === 1) {
-        if (attnSingle) {
-          attnPhaseT = 1;
-          stopAttn();
-          renderDefinition();
-          return;
-        }
-        attnStep = 2;
-      } else if (attnStep === 2) {
-        if (attnSingle) {
-          attnPhaseT = 1;
-          stopAttn();
-          renderDefinition();
-          return;
-        }
-        attnStep = 3;
-      } else {
-        osDone[activeQ] = true;
-        if (attnSingle) {
-          attnPhaseT = 1;
-          stopAttn();
-          renderDefinition();
-          return;
-        }
-        activeQ = (activeQ + 1) % 4;
-        attnStep = 1;
-      }
-    }
-
-    renderDefinition();
-    if (attnPlaying && (io === null || visible.has(1))) attnRaf = window.requestAnimationFrame(attnTick);
+    renderSection(1);
+    ensureLoop();
   }
 
   function stepAttn(): void {
     stopAttn();
-    if (attnPhaseT > 0) {
-      if (attnStep === 1) {
-        attnStep = 2;
-      } else if (attnStep === 2) {
-        attnStep = 3;
+    if (attnPhase > 0) {
+      if (attnStep < 3) {
+        attnStep += 1;
       } else {
+        osDone[activeQ] = true;
         activeQ = (activeQ + 1) % 4;
         attnStep = 1;
       }
-      attnPhaseT = 0;
+      attnPhase = 0;
     }
     startAttn(true);
   }
@@ -917,8 +1505,18 @@ const flash: SceneFactory = (host) => {
   function toggleAttn(): void {
     if (attnPlaying) {
       stopAttn();
-      renderDefinition();
+      renderSection(1);
       return;
+    }
+    if (attnPhase >= 1) {
+      if (attnStep < 3) {
+        attnStep += 1;
+      } else {
+        osDone[activeQ] = true;
+        activeQ = (activeQ + 1) % 4;
+        attnStep = 1;
+      }
+      attnPhase = 0;
     }
     startAttn(false);
   }
@@ -927,112 +1525,460 @@ const flash: SceneFactory = (host) => {
     stopAttn();
     activeQ = 0;
     attnStep = 1;
-    attnPhaseT = 0;
+    attnPhase = 0;
     osDone = [false, false, false, false];
-    renderDefinition();
+    renderSection(1);
   }
 
-  /* ------------------------------ section 2 ------------------------------ */
+  function drawDefinition(art: SVGGElement): void {
+    const phase = clamp01(attnPhase);
+    const logits = DEF_LOGITS[activeQ];
+    const weights = DEF_WEIGHTS[activeQ];
+    const qys = [92, 152, 212, 272];
+    const qCy = qys[activeQ] + 19;
+    const cols = [198, 306, 414, 522];
+    const kY = 88;
+    const sY = 152;
+    const hubY = 216;
+    const wY = 266;
+    const vY = 330;
 
-  function drawMemory(art: SVGGElement): void {
-    art.appendChild(marker("arw-mem", C.dim));
-    const gpuOn = arch === "gpu";
-    const tpuOn = arch === "tpu";
+    // Header + stage progress pills.
+    addTxt(art, 20, 22, "one Q  →  every K  →  softmax  →  every V  →  one O", { size: 10.5, weight: 700, fill: C.fg });
+    addTxt(art, 20, 38, "the outer loop steps over Q; the inner loop pairs it with every K and V", { size: 8.5, fill: C.dim });
+    stagePill(art, 396, 12, 96, "1  Q·K/√d", attnStep === 1, attnStep > 1, C.warn);
+    stagePill(art, 498, 12, 96, "2  exp & Σ", attnStep === 2, attnStep > 2, C.teal);
+    stagePill(art, 600, 12, 100, "3  w·V → O", attnStep === 3, false, C.purple);
 
-    const memBox = (x: number, y: number, w: number, h: number, title: string, sub: string, color: string, dim = false): void => {
-      art.appendChild(s("rect", { x, y, width: w, height: h, rx: 7, fill: C.panel, "fill-opacity": dim ? 0.3 : 0.7, stroke: color, "stroke-opacity": dim ? 0.28 : 0.7 }));
-      txt(x + 12, y + 15, title, { size: 10, weight: 700, fill: dim ? C.dim : color });
-      txt(x + 12, y + h - 7, sub, { size: 8, fill: C.dim });
-    };
-    const speedBar = (x: number, y: number, w: number, frac: number, color: string, label: string, value: string): void => {
-      txt(x, y + 8, label, { size: 8.5, fill: C.dim });
-      art.appendChild(s("rect", { x, y: y + 12, width: w, height: 9, rx: 4.5, fill: C.panel2, stroke: C.line }));
-      art.appendChild(s("rect", { x, y: y + 12, width: Math.max(2, w * Math.min(1, frac)), height: 9, rx: 4.5, fill: color, "fill-opacity": 0.85 }));
-      txt(x + w, y + 8, value, { anchor: "end", size: 8.5, fill: color, mono: true });
-    };
-
-    // Host control plane.
-    art.appendChild(s("rect", { x: 20, y: 20, width: 680, height: 52, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: C.line }));
-    txt(34, 40, "CPU host", { size: 11, weight: 700, fill: C.fg });
-    txt(34, 56, "launches kernels · schedules DMA · owns page tables / coherence", { size: 8.5, fill: C.dim });
-    txt(688, 40, "control plane", { size: 8, fill: C.dim, anchor: "end" });
-    arrow(art, 185, 72, 185, 126, C.dim, "arw-mem");
-    arrow(art, 535, 72, 535, 126, C.dim, "arw-mem");
-    txt(195, 94, "launch / DMA", { size: 8, fill: C.dim });
-    txt(545, 94, "launch / DMA", { size: 8, fill: C.dim });
-
-    // GPU hierarchy.
-    art.appendChild(s("rect", { x: 20, y: 100, width: 330, height: 240, rx: 10, fill: C.panel, "fill-opacity": gpuOn ? 0.4 : 0.18, stroke: C.accent, "stroke-opacity": gpuOn ? 0.55 : 0.2 }));
-    txt(34, 118, "GPU", { size: 13, weight: 700, fill: gpuOn ? C.accent : C.dim });
-    txt(335, 118, gpuOn ? "selected" : "dimmed", { size: 7.5, fill: gpuOn ? C.accent : C.dim, anchor: "end" });
-    memBox(35, 128, 300, 42, "HBM3", "80 GB · 3.35 TB/s", C.accent, !gpuOn);
-    memBox(95, 184, 180, 38, "L2 cache", "50 MB · shared by SMs", C.teal, !gpuOn);
-    art.appendChild(s("rect", { x: 35, y: 238, width: 300, height: 86, rx: 8, fill: C.panel, "fill-opacity": gpuOn ? 0.55 : 0.25, stroke: C.accent, "stroke-opacity": gpuOn ? 0.5 : 0.2 }));
-    txt(47, 256, "SM · streaming multiprocessor", { size: 9, weight: 700, fill: C.dim });
-    txt(47, 274, "SMEM 228 KB · tensor cores", { size: 8.5, fill: gpuOn ? C.fg : C.dim, mono: true });
-    txt(47, 292, "explicit tiling", { size: 8.5, fill: gpuOn ? C.fg : C.dim });
-    txt(47, 308, "caches help; tiling decides", { size: 8.5, fill: gpuOn ? C.warn : C.dim });
-    arrow(art, 185, 170, 185, 184, C.dim, "arw-mem");
-    arrow(art, 185, 222, 185, 238, C.dim, "arw-mem");
-    arrow(art, 210, 238, 210, 222, C.dim, "arw-mem");
-    arrow(art, 210, 184, 210, 170, C.dim, "arw-mem");
-    txt(220, 180, "3.35 TB/s", { size: 8, fill: gpuOn ? C.accent : C.dim, mono: true });
-    txt(220, 233, "on-chip", { size: 8, fill: C.dim });
-
-    // TPU hierarchy.
-    art.appendChild(s("rect", { x: 370, y: 100, width: 330, height: 240, rx: 10, fill: C.panel, "fill-opacity": tpuOn ? 0.4 : 0.18, stroke: C.purple, "stroke-opacity": tpuOn ? 0.55 : 0.2 }));
-    txt(384, 118, "TPU", { size: 13, weight: 700, fill: tpuOn ? C.purple : C.dim });
-    txt(685, 118, tpuOn ? "selected" : "dimmed", { size: 7.5, fill: tpuOn ? C.purple : C.dim, anchor: "end" });
-    memBox(385, 128, 300, 42, "HBM", "95 GB · 2.76 TB/s", C.purple, !tpuOn);
-    memBox(445, 184, 180, 38, "CMEM", "compiler-managed SRAM", C.teal, !tpuOn);
-    art.appendChild(s("rect", { x: 385, y: 238, width: 300, height: 86, rx: 8, fill: C.panel, "fill-opacity": tpuOn ? 0.55 : 0.25, stroke: C.purple, "stroke-opacity": tpuOn ? 0.5 : 0.2 }));
-    txt(397, 256, "MXU + vector unit", { size: 9, weight: 700, fill: C.dim });
-    txt(397, 274, "systolic array · softmax", { size: 8.5, fill: tpuOn ? C.purple : C.dim, mono: true });
-    txt(397, 292, "compiler-scheduled DMA", { size: 8.5, fill: tpuOn ? C.fg : C.dim });
-    txt(397, 308, "block shapes, not caches", { size: 8.5, fill: tpuOn ? C.warn : C.dim });
-    arrow(art, 535, 170, 535, 184, C.dim, "arw-mem");
-    arrow(art, 535, 222, 535, 238, C.dim, "arw-mem");
-    arrow(art, 560, 238, 560, 222, C.dim, "arw-mem");
-    arrow(art, 560, 184, 560, 170, C.dim, "arw-mem");
-    txt(570, 180, "2.76 TB/s", { size: 8, fill: tpuOn ? C.purple : C.dim, mono: true });
-    txt(570, 233, "on-chip", { size: 8, fill: C.dim });
-
-    // Bandwidth ladder: transfer bandwidth, not compute throughput.
-    art.appendChild(s("rect", { x: 20, y: 352, width: 680, height: 94, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: C.teal, "stroke-opacity": 0.45 }));
-    txt(34, 372, "bandwidth ladder · H100-class · approximate", { size: 9.5, weight: 700, fill: C.teal });
-    const bwRows = [
-      { label: "HBM", value: "3.35 TB/s", frac: 3.35 / 30, color: C.accent },
-      { label: "L2 / on-chip path", value: "~10 TB/s", frac: 10 / 30, color: C.teal },
-      { label: "SMEM → RF", value: "~30 TB/s agg.", frac: 1, color: C.ok },
-    ];
-    bwRows.forEach((row, i) => {
-      const y = 382 + i * 16;
-      txt(34, y + 8, row.label, { size: 8, fill: C.dim });
-      art.appendChild(s("rect", { x: 150, y, width: 290, height: 8, rx: 4, fill: C.panel2, stroke: C.line }));
-      art.appendChild(s("rect", { x: 150, y, width: Math.max(2, 290 * row.frac), height: 8, rx: 4, fill: row.color, "fill-opacity": 0.85 }));
-      txt(455, y + 8, row.value, { size: 8, fill: row.color, mono: true });
+    // Left Q column card.
+    panelCard(art, 20, 56, 96, 338, "Q loop", C.accent);
+    qys.forEach((y, i) => {
+      const isActive = i === activeQ;
+      if (isActive) {
+        art.appendChild(
+          s("rect", {
+            x: 31,
+            y: y - 3,
+            width: 74,
+            height: 44,
+            rx: 9,
+            fill: "none",
+            stroke: C.accent,
+            "stroke-width": 1.4,
+            "stroke-opacity": 0.55,
+            filter: glowUrl(),
+          }),
+        );
+      }
+      art.appendChild(
+        s("rect", {
+          x: 34,
+          y,
+          width: 68,
+          height: 38,
+          rx: 7,
+          fill: isActive ? C.accent : C.panel2,
+          "fill-opacity": isActive ? 0.2 : 0.58,
+          stroke: isActive ? C.accent : C.line,
+          "stroke-width": isActive ? 1.5 : 1,
+        }),
+      );
+      tex(art, 68, y + 23, "Q_" + i, {
+        size: 11.5,
+        align: "center",
+        weight: 700,
+        color: isActive ? C.fg : C.dim,
+      });
     });
-    txt(34, 438, "TB/s, approximate; compute FLOP/s is a separate axis", { size: 7.5, fill: C.dim });
+    addTxt(art, 68, 376, "one Q at a time", { size: 8.5, fill: C.dim, anchor: "middle" });
 
-    // Unified memory case.
-    art.appendChild(s("rect", { x: 20, y: 462, width: 680, height: 70, rx: 9, fill: C.panel, "fill-opacity": 0.5, stroke: C.teal, "stroke-opacity": 0.45 }));
-    txt(34, 482, "Unified memory · the case", { size: 10.5, weight: 700, fill: C.teal });
-    txt(34, 500, "CPU and accelerator share one address space; no explicit H2D/D2H copies", { size: 8.5, fill: C.fg });
-    txt(34, 516, "still HBM-bound; coherence and capacity are the trade-offs", { size: 8.5, fill: C.warn });
+    // Central compute stage card.
+    panelCard(art, 132, 56, 456, 338, "inner loop over K / V", C.dim);
+    addTxt(art, 574, 75, "active: Q" + activeQ, { size: 8.5, fill: C.accent, anchor: "end", mono: true });
 
-    svgBtn(art, 20, 548, 90, gpuOn ? "✓ GPU" : "GPU", () => { arch = "gpu"; renderSection(0); }, true, { pressed: gpuOn });
-    svgBtn(art, 118, 548, 90, tpuOn ? "✓ TPU" : "TPU", () => { arch = "tpu"; renderSection(0); }, true, { pressed: tpuOn });
-    txt(220, 566, "toggle target: architectures and scheduling differ", { size: 8.5, fill: C.dim });
+    // Right O column card.
+    panelCard(art, 604, 56, 96, 338, "O output", C.purple);
+    qys.forEach((y, i) => {
+      const isActive = i === activeQ;
+      const done = osDone[i];
+      const oArrive = isActive && attnStep === 3 ? segmentEase(phase, 0.72, 1.0) : 0;
+      const lit = done || oArrive > 0.05;
+      if (isActive && oArrive > 0.1) {
+        art.appendChild(
+          s("rect", {
+            x: 615,
+            y: y - 3,
+            width: 74,
+            height: 44,
+            rx: 9,
+            fill: "none",
+            stroke: C.purple,
+            "stroke-width": 1.5,
+            "stroke-opacity": 0.65 * oArrive,
+            filter: glowUrl(),
+          }),
+        );
+      }
+      art.appendChild(
+        s("rect", {
+          x: 618,
+          y,
+          width: 68,
+          height: 38,
+          rx: 7,
+          fill: lit ? C.purple : C.panel2,
+          "fill-opacity": done ? 0.24 : lit ? 0.1 + 0.16 * oArrive : 0.58,
+          stroke: lit ? C.purple : isActive ? C.purple : C.line,
+          "stroke-opacity": lit ? 0.9 : isActive ? 0.45 : 0.8,
+          "stroke-width": isActive ? 1.4 : 1,
+        }),
+      );
+      tex(art, 652, y + 23, done ? "O_" + i + " ✓" : "O_" + i, {
+        size: 11,
+        align: "center",
+        weight: 700,
+        color: lit ? C.fg : C.dim,
+      });
+    });
+    addTxt(art, 652, 376, "one O per Q", { size: 8.5, fill: C.dim, anchor: "middle" });
+
+    // Draw connectors & per-column K, logits, softmax hub, weights, V.
+    const logitsReady = attnStep > 1 || (attnStep === 1 && phase > 0.55);
+    const weightsReveal = attnStep > 2 ? 1 : attnStep === 2 ? segmentEase(phase, 0.46, 0.96) : 0;
+
+    cols.forEach((cx, j) => {
+      // K_j box.
+      const kActive = attnStep === 1;
+      art.appendChild(
+        s("rect", {
+          x: cx - 36,
+          y: kY,
+          width: 72,
+          height: 30,
+          rx: 7,
+          fill: kActive ? C.ok : C.panel2,
+          "fill-opacity": kActive ? 0.16 : 0.55,
+          stroke: kActive ? C.ok : C.line,
+          "stroke-opacity": kActive ? 0.85 : 0.7,
+        }),
+      );
+      tex(art, cx, kY + 19, "K_" + j, { size: 11, align: "center", weight: 700, color: kActive ? C.fg : C.dim });
+
+      // Step 1 guide & active flows: Q_i -> s_j and K_j -> s_j.
+      const sFlowT = attnStep === 1 && phase > 0 ? segmentEase(phase, j * 0.05, 0.62 + j * 0.05) : 0;
+      const showStep1Guides = attnStep === 1;
+      if (showStep1Guides) {
+        cubicPath(
+          art,
+          { x: 102, y: qCy },
+          { x: 130, y: qCy },
+          { x: cx - 32, y: sY + 12 },
+          { x: cx - 38, y: sY + 14 },
+          {
+            stroke: C.accent,
+            width: phase > 0 ? 1.35 : 1,
+            opacity: phase > 0 ? 0.55 : 0.22,
+            dash: phase > 0 ? undefined : "3 3",
+            beadT: phase > 0 ? sFlowT : undefined,
+            beadR: 2.8,
+          },
+        );
+        quadPath(
+          art,
+          { x: cx, y: kY + 30 },
+          { x: cx, y: (kY + 30 + sY) / 2 },
+          { x: cx, y: sY - 2 },
+          {
+            stroke: C.ok,
+            width: phase > 0 ? 1.4 : 1,
+            opacity: phase > 0 ? 0.65 : 0.28,
+            dash: phase > 0 ? undefined : "3 3",
+            markerEnd: phase > 0 ? mid("g") : mid("d"),
+            beadT: phase > 0 ? sFlowT : undefined,
+            beadR: 2.7,
+          },
+        );
+      }
+
+      // Logit chip s_j.
+      const sPop = attnStep > 1 ? 1 : attnStep === 1 ? segmentEase(phase, 0.52 + j * 0.05, 0.82 + j * 0.05) : 0;
+      const sLit = logitsReady && sPop > 0.05;
+      art.appendChild(
+        s("rect", {
+          x: cx - 38,
+          y: sY,
+          width: 76,
+          height: 28,
+          rx: 7,
+          fill: sLit ? C.warn : C.panel2,
+          "fill-opacity": sLit ? (attnStep === 1 ? 0.18 * sPop : 0.11) : 0.45,
+          stroke: sLit ? C.warn : C.line,
+          "stroke-opacity": sLit ? (attnStep === 1 ? 0.85 * sPop : 0.42) : 0.55,
+        }),
+      );
+      if (attnStep === 1 && sPop > 0.15 && sPop < 0.95) {
+        art.appendChild(
+          s("circle", {
+            cx,
+            cy: sY + 14,
+            r: 8 + 14 * sPop,
+            fill: "none",
+            stroke: C.warn,
+            "stroke-opacity": 0.45 * (1 - sPop),
+          }),
+        );
+      }
+      if (sLit) {
+        const val = logits[j];
+        const sign = val >= 0 ? "+" : "";
+        tex(art, cx, sY + 18, "s_" + j + "=" + sign + val.toFixed(2), {
+          size: 8.6,
+          align: "center",
+          color: attnStep === 1 ? C.fg : C.warn,
+          weight: attnStep === 1 ? 600 : 500,
+        });
+      } else {
+        tex(art, cx, sY + 18, "q·k_" + j + "/√d", { size: 8.2, align: "center", color: C.dim });
+      }
+
+      // Step 2 flows: logits -> Σ exp(s - m) hub -> normalized weights.
+      if (attnStep === 2) {
+        const inT = segmentEase(phase, j * 0.04, 0.46 + j * 0.04);
+        cubicPath(
+          art,
+          { x: cx, y: sY + 28 },
+          { x: cx, y: sY + 42 },
+          { x: 360, y: hubY - 26 },
+          { x: 360, y: hubY - 15 },
+          {
+            stroke: C.warn,
+            width: 1.3,
+            opacity: 0.5,
+            beadT: inT,
+            beadR: 2.8,
+          },
+        );
+        const outT = segmentEase(phase, 0.44 + j * 0.04, 0.92 + j * 0.02);
+        cubicPath(
+          art,
+          { x: 360, y: hubY + 15 },
+          { x: 360, y: hubY + 28 },
+          { x: cx, y: wY - 14 },
+          { x: cx, y: wY - 2 },
+          {
+            stroke: C.teal,
+            width: 1.35,
+            opacity: 0.58,
+            markerEnd: mid("t"),
+            beadT: outT,
+            beadR: 2.8,
+          },
+        );
+      }
+
+      // Weight bar w_j.
+      const wVal = weights[j];
+      const wOn = weightsReveal > 0.02;
+      art.appendChild(
+        s("rect", {
+          x: cx - 36,
+          y: wY + 12,
+          width: 72,
+          height: 10,
+          rx: 5,
+          fill: C.panel2,
+          stroke: wOn ? C.ok : C.line,
+          "stroke-opacity": wOn ? 0.55 : 0.55,
+        }),
+      );
+      if (wOn) {
+        const fillW = Math.max(4, 72 * wVal * weightsReveal);
+        art.appendChild(
+          s("rect", {
+            x: cx - 36,
+            y: wY + 12,
+            width: fillW,
+            height: 10,
+            rx: 5,
+            fill: C.ok,
+            "fill-opacity": 0.82,
+          }),
+        );
+        tex(art, cx, wY + 7, "w_" + j + "=" + (wVal * weightsReveal).toFixed(2), {
+          size: 8.5,
+          align: "center",
+          color: C.ok,
+          weight: 600,
+        });
+      } else {
+        tex(art, cx, wY + 7, "w_" + j, { size: 8.5, align: "center", color: C.dim });
+      }
+
+      // V_j box.
+      const vActive = attnStep === 3;
+      const vMergeT = vActive ? segmentEase(phase, 0.0, 0.42) : 0;
+      if (vActive) {
+        quadPath(
+          art,
+          { x: cx, y: wY + 24 },
+          { x: cx, y: (wY + 24 + vY) / 2 },
+          { x: cx, y: vY - 2 },
+          {
+            stroke: C.ok,
+            width: 1.4,
+            opacity: 0.65,
+            markerEnd: mid("g"),
+            beadT: vMergeT,
+            beadR: 2.7,
+          },
+        );
+      }
+      art.appendChild(
+        s("rect", {
+          x: cx - 36,
+          y: vY,
+          width: 72,
+          height: 30,
+          rx: 7,
+          fill: vActive ? C.purple : C.panel2,
+          "fill-opacity": vActive ? 0.14 + 0.12 * vMergeT : 0.55,
+          stroke: vActive ? C.purple : C.line,
+          "stroke-opacity": vActive ? 0.85 : 0.7,
+        }),
+      );
+      tex(art, cx, vY + 19, vActive && vMergeT > 0.65 ? "w_" + j + "·V_" + j : "V_" + j, {
+        size: vActive && vMergeT > 0.65 ? 9.5 : 11,
+        align: "center",
+        weight: 700,
+        color: vActive ? C.fg : C.dim,
+      });
+
+      // Step 3 weighted value flow -> horizontal merge bus below V_j.
+      if (vActive) {
+        const busIn = segmentEase(phase, 0.34 + j * 0.04, 0.7 + j * 0.03);
+        quadPath(
+          art,
+          { x: cx, y: vY + 30 },
+          { x: cx, y: 378 },
+          { x: 576, y: 378 },
+          {
+            stroke: C.purple,
+            width: 1.4,
+            opacity: 0.58,
+            beadT: busIn,
+            beadR: 2.8,
+          },
+        );
+      }
+    });
+
+    // Step 3 routed trunk: merge junction (576, 378) -> open right gutter (x=596) -> active O_i.
+    if (attnStep === 3) {
+      const trunkT = segmentEase(phase, 0.52, 0.96);
+      const riserTop = qCy + 14;
+      const trunkD =
+        "M 576 378 Q 596 378, 596 358 L 596 " +
+        riserTop.toFixed(1) +
+        " Q 596 " +
+        qCy.toFixed(1) +
+        ", 616 " +
+        qCy.toFixed(1);
+      art.appendChild(
+        s("path", {
+          d: trunkD,
+          fill: "none",
+          stroke: C.purple,
+          "stroke-width": 1.65,
+          "stroke-opacity": 0.82,
+          "stroke-linecap": "round",
+          "marker-end": mid("p"),
+        }),
+      );
+      art.appendChild(
+        s("circle", {
+          cx: 576,
+          cy: 378,
+          r: 3.2,
+          fill: C.purple,
+          "fill-opacity": 0.85,
+        }),
+      );
+      if (trunkT > 0.02 && trunkT < 0.98) {
+        const len1 = 31;
+        const len2 = Math.max(1, 358 - riserTop);
+        const len3 = 24;
+        const totalLen = len1 + len2 + len3;
+        const dist = trunkT * totalLen;
+        let pt: Pt;
+        if (dist <= len1) {
+          pt = quadPoint({ x: 576, y: 378 }, { x: 596, y: 378 }, { x: 596, y: 358 }, dist / len1);
+        } else if (dist <= len1 + len2) {
+          pt = { x: 596, y: lerp(358, riserTop, (dist - len1) / len2) };
+        } else {
+          pt = quadPoint({ x: 596, y: riserTop }, { x: 596, y: qCy }, { x: 616, y: qCy }, (dist - len1 - len2) / len3);
+        }
+        const fade = Math.min(1, Math.min(trunkT / 0.14, (1 - trunkT) / 0.14));
+        bead(art, pt.x, pt.y, C.purple, 3.2, fade * 0.95);
+      }
+    }
+
+    // Softmax hub: Σ exp(s_j − m).
+    const hubActive = attnStep === 2;
+    const hubGlow = hubActive ? segmentEase(phase, 0.28, 0.62) : 0;
+    art.appendChild(
+      s("rect", {
+        x: 280,
+        y: hubY - 15,
+        width: 160,
+        height: 30,
+        rx: 15,
+        fill: hubActive ? C.teal : C.panel2,
+        "fill-opacity": hubActive ? 0.14 + 0.14 * hubGlow : 0.55,
+        stroke: hubActive ? C.teal : C.line,
+        "stroke-opacity": hubActive ? 0.9 : 0.6,
+        "stroke-width": hubActive ? 1.4 : 1,
+      }),
+    );
+    tex(art, 360, hubY + 4, "Σ exp(s_j − m)", {
+      size: 10,
+      align: "center",
+      color: hubActive ? C.fg : C.dim,
+      weight: hubActive ? 700 : 500,
+    });
+    if (hubActive) {
+      addTxt(art, 452, hubY + 3.5, "softmax denom · Σw = 1.00", { size: 8.2, fill: C.teal });
+    }
+
+    // Stage caption + controls.
+    const stage = [
+      "",
+      "1 · Dot active Q with every K and divide by √d to form scaled logits s.",
+      "2 · Apply exp(s − m) and sum into the denominator, then normalize into weights w.",
+      "3 · Weight each V by w and sum all weighted values into O. Then advance to the next Q.",
+    ][attnStep];
+    addTxt(art, 20, 422, stage, { size: 9.5, fill: C.fg });
+
+    svgBtn(art, 20, 444, 82, "▶ Step", () => { stepAttn(); });
+    svgBtn(art, 110, 444, 92, attnPlaying ? "⏸ Pause" : "▶ Run", () => { toggleAttn(); });
+    svgBtn(art, 210, 444, 80, "↺ Reset", () => { resetAttn(); });
+    addTxt(art, 306, 461, "step " + attnStep + " / 3  ·  Q" + activeQ, { size: 9.2, fill: C.dim, mono: true });
+    addTxt(art, 20, 496, "The inner loop is over K/V; the outer loop is over Q.", { size: 9, fill: C.dim });
   }
 
   /* ------------------------------ section 3 ------------------------------ */
 
   function stopNaive(): void {
-    if (naiveTimer !== null) {
-      window.clearTimeout(naiveTimer);
-      naiveTimer = null;
-    }
     naivePlaying = false;
+    naiveDwell = 0;
+  }
+
+  function advanceNaiveTo(nextStep: number): void {
+    naiveFromMs = lerp(naiveFromMs, naiveToMs, easeInOutCubic(naiveTween));
+    naiveStep = nextStep;
+    naiveToMs = naiveStepMs(nextStep);
+    naiveTween = 0;
+    renderSection(2);
+    ensureLoop();
   }
 
   function toggleNaive(): void {
@@ -1041,266 +1987,416 @@ const flash: SceneFactory = (host) => {
       renderSection(2);
       return;
     }
-    if (naiveStep >= 4) naiveStep = 0;
+    if (naiveStep >= 4) {
+      naiveStep = 0;
+      naiveFromMs = 0;
+      naiveToMs = 0;
+      naiveTween = 1;
+    }
     naivePlaying = true;
-    const tick = (): void => {
-      if (!naivePlaying) return;
-      if (naiveStep >= 4) {
-        naivePlaying = false;
-        naiveTimer = null;
-        renderSection(2);
-        return;
-      }
-      naiveStep += 1;
-      renderSection(2);
-      naiveTimer = window.setTimeout(tick, 950);
-    };
-    naiveTimer = window.setTimeout(tick, 500);
-    renderSection(2);
+    naiveDwell = 0;
+    advanceNaiveTo(naiveStep + 1);
   }
 
   function stepNaive(): void {
     stopNaive();
-    naiveStep = naiveStep >= 4 ? 0 : naiveStep + 1;
-    renderSection(2);
+    if (naiveStep >= 4) {
+      naiveStep = 0;
+      naiveFromMs = 0;
+      naiveToMs = 0;
+      naiveTween = 1;
+      renderSection(2);
+    } else {
+      advanceNaiveTo(naiveStep + 1);
+    }
   }
 
   function resetNaive(): void {
     stopNaive();
     naiveStep = 0;
+    naiveFromMs = 0;
+    naiveToMs = 0;
+    naiveTween = 1;
     renderSection(2);
   }
 
   function drawNaive(art: SVGGElement): void {
-    const T = {
-      total: 61.3,
-      steps: [
-        { label: "QKᵀ", cpu: [0.46, 6.06], gpu: [5.86, 15.61], kind: "tensor", kernel: "turing_fp16_s1688gemm", read: "Q, K", write: "S", readBytes: "32 MiB", writeBytes: "1 GiB", color: C.ok },
-        { label: "scale/mask", cpu: [6.16, 6.34], gpu: [15.61, 24.38], kind: "vector", kernel: "vectorized_elementwise", read: "S", write: "S", readBytes: "1 GiB", writeBytes: "1 GiB", color: C.warn },
-        { label: "softmax", cpu: [6.36, 10.33], gpu: [24.38, 54.11], kind: "vector", kernel: "cunn_SoftMaxForward", read: "S", write: "P", readBytes: "1 GiB", writeBytes: "1 GiB", color: C.warn },
-        { label: "PV", cpu: [10.35, 10.60], gpu: [54.11, 61.25], kind: "tensor", kernel: "turing_fp16_s1688gemm", read: "P, V", write: "O", readBytes: "1.01 GiB", writeBytes: "16 MiB", color: C.ok },
-      ],
+    const T = NAIVE_TRACE;
+    const x0 = 148;
+    const x1 = 682;
+    const span = x1 - x0;
+    const X = (ms: number): number => x0 + (ms / T.total) * span;
+    const W = (ms: number): number => (ms / T.total) * span;
+    const playheadMs = lerp(naiveFromMs, naiveToMs, easeInOutCubic(naiveTween));
+    const playheadX = X(playheadMs);
+
+    // Header.
+    addTxt(art, 20, 22, "naive attention · real Tesla T4 trace", { size: 11, weight: 700, fill: C.fg });
+    addTxt(art, 20, 38, "torch 2.11.0+cu130 · B=4 H=8 N=4096 D=64 · FP16", { size: 8.5, fill: C.dim });
+    addTxt(art, 698, 22, "wall 61.3 ms · GPU active 55.4 ms", { size: 8.5, fill: C.dim, anchor: "end", mono: true });
+    addTxt(art, 698, 38, "peak 2.22 GB", { size: 8.5, fill: C.warn, anchor: "end", weight: 600, mono: true });
+
+    // Timeline card.
+    panelCard(art, 20, 48, 680, 174, "", C.dim);
+
+    // Time axis + subtle vertical grid.
+    const ticks = [0, 15, 30, 45, 61.3];
+    art.appendChild(s("line", { x1: x0, y1: 68, x2: x1, y2: 68, stroke: C.line, "stroke-opacity": 0.85 }));
+    ticks.forEach((ms) => {
+      const tx = X(ms);
+      art.appendChild(s("line", { x1: tx, y1: 66, x2: tx, y2: 214, stroke: C.line, "stroke-opacity": 0.32, "stroke-dasharray": "2 3" }));
+      addTxt(art, tx, 62, ms === 61.3 ? "61.3 ms" : ms + " ms", {
+        size: 8,
+        fill: C.dim,
+        anchor: ms === 0 ? "start" : ms === 61.3 ? "end" : "middle",
+        mono: true,
+      });
+    });
+
+    const progBand = (
+      msStart: number,
+      msEnd: number,
+      y: number,
+      h: number,
+      color: string,
+      label: string,
+      stepIdx: number,
+      useGpuWindow = true,
+    ): void => {
+      const bx = X(msStart);
+      const bw = Math.max(2, W(msEnd - msStart));
+      const reached = useGpuWindow ? clamp01((playheadMs - msStart) / Math.max(0.01, msEnd - msStart)) : naiveStep >= stepIdx + 1 ? 1 : 0;
+      const isLit = reached > 0.01;
+      art.appendChild(
+        s("rect", {
+          x: bx,
+          y,
+          width: bw,
+          height: h,
+          rx: 3.5,
+          fill: color,
+          "fill-opacity": 0.06,
+          stroke: color,
+          "stroke-opacity": isLit ? 0.85 : 0.22,
+        }),
+      );
+      if (isLit) {
+        art.appendChild(
+          s("rect", {
+            x: bx,
+            y,
+            width: Math.max(2, bw * reached),
+            height: h,
+            rx: 3.5,
+            fill: color,
+            "fill-opacity": 0.26,
+          }),
+        );
+      }
+      if (bw > 44) {
+        addTxt(art, bx + 5, y + h / 2 + 3, label, {
+          size: h >= 18 ? 8 : 7.8,
+          fill: isLit ? C.fg : C.dim,
+          mono: true,
+        });
+      }
     };
-    const x0 = 150;
-    const x1 = 680;
-    const X = (ms: number): number => x0 + (ms / T.total) * (x1 - x0);
-    const W = (ms: number): number => (ms / T.total) * (x1 - x0);
-    const active = (i: number): boolean => naiveStep === i + 1;
-    const done = (i: number): boolean => naiveStep > i + 1;
-    const band = (x: number, y: number, w: number, color: string, label: string, on: boolean, h = 18, fontSize = 6.5): void => {
-      art.appendChild(s("rect", { x, y, width: Math.max(2, w), height: h, rx: 3, fill: color, "fill-opacity": on ? 0.28 : 0.07, stroke: color, "stroke-opacity": on ? 0.95 : 0.22 }));
-      const baseline = h <= 14 ? y + h - 3.5 : y + h / 2 + 2.5;
-      if (w > 36) txt(x + 5, baseline, label, { size: fontSize, fill: on ? color : C.dim, mono: true });
-    };
 
-    txt(20, 24, "naive attention · real trace", { size: 11, weight: 700, fill: C.fg });
-    txt(20, 42, "Tesla T4 · torch 2.11.0+cu130 · B=4 H=8 N=4096 D=64 · FP16", { size: 8, fill: C.dim });
-    txt(688, 24, "wall 61.3 ms · GPU active 55.4 ms", { size: 8, fill: C.dim, anchor: "end" });
-    txt(688, 42, "peak 2.22 GB", { size: 8, fill: C.warn, anchor: "end" });
-
-    // Time-axis scale cues.
-    txt(x0, 56, "0 ms", { size: 7, fill: C.dim, mono: true });
-    txt(x1, 56, "61.3 ms", { size: 7, fill: C.dim, anchor: "end", mono: true });
-    art.appendChild(s("line", { x1: x0, y1: 60, x2: x1, y2: 60, stroke: C.line, "stroke-opacity": 0.7 }));
-    art.appendChild(s("line", { x1: x0, y1: 58, x2: x0, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
-    art.appendChild(s("line", { x1: x1, y1: 58, x2: x1, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
-
-    txt(20, 77, "CPU", { size: 8.5, weight: 700, fill: C.dim });
+    // Lane 1: CPU.
+    addTxt(art, 34, 87, "CPU", { size: 9, weight: 600, fill: C.dim });
     T.steps.forEach((st, i) => {
-      const on = active(i) || done(i);
-      band(X(st.cpu[0]), 66, W(st.cpu[1] - st.cpu[0]), C.dim, st.label, on, 14, 7);
+      progBand(st.cpu[0], st.cpu[1], 76, 14, C.dim, st.short, i, false);
     });
-    art.appendChild(s("rect", { x: X(10.68), y: 83, width: W(61.27 - 10.68), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
-    txt(X(10.68) + 4, 98, "CPU waits on GPU", { size: 7, fill: C.dim });
+    art.appendChild(s("rect", { x: X(10.68), y: 94, width: W(61.27 - 10.68), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
+    addTxt(art, X(10.68) + 4, 108, "CPU waits on GPU", { size: 8, fill: C.dim });
 
-    txt(20, 121, "GPU stream", { size: 8.5, weight: 700, fill: C.dim });
-    T.steps.forEach((st, i) => {
-      const on = active(i) || done(i);
-      band(X(st.gpu[0]), 108, W(st.gpu[1] - st.gpu[0]), st.color, st.label + " " + (st.gpu[1] - st.gpu[0]).toFixed(1) + " ms", on, 18, 6.5);
-    });
-    txt(X(0) + 4, 137, "idle / launch", { size: 6.5, fill: C.bad });
-
-    txt(20, 165, "HBM traffic", { size: 8.5, weight: 700, fill: C.dim });
-    T.steps.forEach((st, i) => {
-      const on = active(i) || done(i);
-      const x = X(st.gpu[0]);
-      const w = W(st.gpu[1] - st.gpu[0]);
-      band(x, 148, w, st.kind === "tensor" ? C.ok : C.warn, "read " + st.read, on, 13, 7.5);
-      band(x, 164, w, C.bad, "write " + st.write, on, 13, 7.5);
-    });
-
-    txt(20, 197, "compute active", { size: 8.5, weight: 700, fill: C.dim });
-    T.steps.forEach((st, i) => {
-      const on = active(i) || done(i);
-      band(X(st.gpu[0]), 187, W(st.gpu[1] - st.gpu[0]), st.kind === "tensor" ? C.ok : C.warn, st.kind, on, 13, 7.5);
-    });
-
-    txt(20, 224, "HBM buffers", { size: 8.5, weight: 700, fill: C.dim });
-    const alloc = (x: number, w: number, label: string, on: boolean, color: string, sub: string): void => {
-      art.appendChild(s("rect", { x, y: 232, width: w, height: 26, rx: 5, fill: on ? color : C.panel2, "fill-opacity": on ? 0.18 : 0.45, stroke: on ? color : C.line }));
-      txt(x + 6, 249, label, { size: 8.5, fill: on ? C.fg : C.dim, mono: true });
-      txt(x + w - 6, 249, sub, { size: 6.5, fill: on ? color : C.dim, anchor: "end", mono: true });
-    };
-    alloc(150, 58, "Q", true, C.accent, "16 MiB");
-    alloc(214, 58, "K", true, C.accent, "16 MiB");
-    alloc(278, 58, "V", true, C.accent, "16 MiB");
-    alloc(342, 82, "S", naiveStep >= 1, C.bad, "1 GiB");
-    alloc(430, 82, "P", naiveStep >= 3, C.purple, "1 GiB");
-    alloc(518, 58, "O", naiveStep >= 4, C.ok, "16 MiB");
-    txt(
-      586,
-      249,
-      naiveStep >= 3 ? "peak: S + P" : naiveStep >= 1 ? "S live (1 GiB)" : "Q/K/V only",
-      { size: 7.5, fill: naiveStep >= 3 ? C.bad : naiveStep >= 1 ? C.warn : C.dim },
+    // Lane 2: GPU stream.
+    addTxt(art, 34, 128, "GPU stream", { size: 9, weight: 600, fill: C.dim });
+    art.appendChild(
+      s("rect", {
+        x: X(0),
+        y: 116,
+        width: W(5.86),
+        height: 20,
+        rx: 3.5,
+        fill: C.bad,
+        "fill-opacity": 0.08,
+        stroke: C.bad,
+        "stroke-opacity": 0.45,
+        "stroke-dasharray": "3 2",
+      }),
     );
+    addTxt(art, X(2.93), 129, "idle", { size: 7.8, fill: C.bad, anchor: "middle", mono: true });
+    T.steps.forEach((st, i) => {
+      const dur = (st.gpu[1] - st.gpu[0]).toFixed(1);
+      const lbl = st.label === "softmax" ? "softmax · " + dur + " ms" : st.short + " " + dur + "ms";
+      progBand(st.gpu[0], st.gpu[1], 116, 20, st.color, lbl, i);
+    });
 
+    // Lane 3: HBM traffic.
+    addTxt(art, 34, 165, "HBM traffic", { size: 9, weight: 600, fill: C.dim });
+    T.steps.forEach((st, i) => {
+      progBand(st.gpu[0], st.gpu[1], 146, 14, st.kind === "tensor" ? C.ok : C.warn, "read " + st.read, i);
+      progBand(st.gpu[0], st.gpu[1], 163, 14, C.bad, "write " + st.write, i);
+    });
+
+    // Lane 4: Compute active.
+    addTxt(art, 34, 199, "compute active", { size: 9, weight: 600, fill: C.dim });
+    T.steps.forEach((st, i) => {
+      progBand(st.gpu[0], st.gpu[1], 188, 15, st.kind === "tensor" ? C.ok : C.warn, st.kind, i);
+    });
+
+    // Glowing playhead needle contained cleanly inside the timeline card.
+    art.appendChild(
+      s("line", {
+        x1: playheadX,
+        y1: 68,
+        x2: playheadX,
+        y2: 214,
+        stroke: C.accent,
+        "stroke-width": 1.4,
+        "stroke-opacity": 0.82,
+        "stroke-dasharray": "3 3",
+      }),
+    );
+    bead(art, playheadX, 68, C.accent, 3.0, 0.95);
+
+    // HBM buffers card (playhead never crosses this card!).
+    panelCard(art, 20, 230, 680, 66, "HBM buffers", C.dim);
+    const statusText =
+      naiveStep >= 3 ? "peak: S + P (2.22 GB)" : naiveStep >= 1 ? "S live (1 GiB)" : "Q / K / V only (48 MiB)";
+    const statusColor = naiveStep >= 3 ? C.bad : naiveStep >= 1 ? C.warn : C.dim;
+    art.appendChild(
+      s("rect", {
+        x: 516,
+        y: 237,
+        width: 170,
+        height: 18,
+        rx: 9,
+        fill: statusColor,
+        "fill-opacity": 0.14,
+        stroke: statusColor,
+        "stroke-opacity": 0.55,
+      }),
+    );
+    addTxt(art, 601, 249, statusText, { size: 8.2, fill: statusColor, anchor: "middle", mono: true, weight: 600 });
+
+    const alloc = (x: number, w: number, label: string, on: boolean, color: string, sub: string): void => {
+      art.appendChild(
+        s("rect", {
+          x,
+          y: 260,
+          width: w,
+          height: 26,
+          rx: 6,
+          fill: on ? color : C.panel2,
+          "fill-opacity": on ? 0.18 : 0.45,
+          stroke: on ? color : C.line,
+          "stroke-opacity": on ? 0.85 : 0.6,
+        }),
+      );
+      addTxt(art, x + 8, 276.5, label, { size: 9, weight: 700, fill: on ? C.fg : C.dim, mono: true });
+      addTxt(art, x + w - 8, 276.5, sub, { size: 8, fill: on ? color : C.dim, anchor: "end", mono: true });
+    };
+    alloc(34, 84, "Q", true, C.accent, "16 MiB");
+    alloc(126, 84, "K", true, C.accent, "16 MiB");
+    alloc(218, 84, "V", true, C.accent, "16 MiB");
+    alloc(310, 140, "S", naiveStep >= 1, C.bad, "1 GiB");
+    alloc(458, 140, "P", naiveStep >= 3, C.purple, "1 GiB");
+    alloc(606, 80, "O", naiveStep >= 4, C.ok, "16 MiB");
+
+    // Step inspector card.
     const cur = naiveStep > 0 ? T.steps[naiveStep - 1] : null;
-    art.appendChild(s("rect", { x: 20, y: 276, width: 680, height: 96, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: cur ? cur.color : C.line, "stroke-opacity": 0.55 }));
+    panelCard(art, 20, 306, 680, 96, "", C.dim, {
+      stroke: cur ? cur.color : C.line,
+      strokeOpacity: cur ? 0.65 : 1,
+    });
     if (!cur) {
-      txt(34, 298, "baseline · Q/K/V resident in HBM", { size: 10, weight: 700, fill: C.accent });
-      txt(34, 316, "Press Play or Step to advance through the captured trace.", { size: 8.5, fill: C.fg });
-      txt(34, 334, "CPU launches; GPU work is serialized on one stream.", { size: 8.5, fill: C.dim });
+      addTxt(art, 34, 327, "baseline · Q / K / V resident in HBM", { size: 10, weight: 700, fill: C.accent });
+      addTxt(art, 34, 347, "Press Play or Step to advance through the captured Tesla T4 trace.", { size: 9, fill: C.fg });
+      addTxt(art, 34, 366, "CPU launches four separate kernels; GPU work is serialized on one stream.", { size: 8.8, fill: C.dim });
+      addTxt(art, 34, 385, "Notice how S and P (1 GiB each) dominate both HBM capacity and bandwidth.", { size: 8.5, fill: C.dim });
     } else {
-      txt(34, 298, cur.label + " · " + (cur.gpu[1] - cur.gpu[0]).toFixed(2) + " ms GPU", { size: 10.5, weight: 700, fill: cur.color });
-      txt(34, 316, "kernel: " + cur.kernel, { size: 8, fill: C.fg, mono: true });
-      txt(34, 334, "HBM: read " + cur.readBytes + " · write " + cur.writeBytes, { size: 8.5, fill: C.fg });
-      txt(
+      addTxt(art, 34, 327, cur.label + " · " + (cur.gpu[1] - cur.gpu[0]).toFixed(2) + " ms GPU", {
+        size: 10.5,
+        weight: 700,
+        fill: cur.color,
+      });
+      addTxt(art, 686, 327, cur.detail, { size: 8.5, fill: C.dim, anchor: "end" });
+      addTxt(art, 34, 347, "kernel: " + cur.kernel, { size: 8.5, fill: C.fg, mono: true });
+      addTxt(art, 34, 366, "HBM I/O: read " + cur.readBytes + "  ·  write " + cur.writeBytes, { size: 9, fill: C.fg });
+      addTxt(
+        art,
         34,
-        352,
-        "buffers: " + (naiveStep >= 4 ? "S, P, and O live" : naiveStep >= 3 ? "S and P live" : naiveStep >= 1 ? "S live" : "Q/K/V live"),
-        { size: 8.5, fill: C.warn },
+        386,
+        "live buffers: " +
+          (naiveStep >= 4 ? "Q, K, V, S, P, and O live" : naiveStep >= 3 ? "Q, K, V, S, and P live" : "Q, K, V, and S live"),
+        { size: 8.8, fill: C.warn },
       );
     }
-    txt(20, 396, "CPU enqueues all four kernels by 10.6 ms; the GPU spends 55.4 ms executing.", { size: 8, fill: C.dim });
-    txt(20, 414, "HBM bytes are derived from tensor shapes; timing comes from the captured T4 profile.", { size: 8, fill: C.dim });
 
-    const playhead = naiveStep > 0 ? X(T.steps[naiveStep - 1].gpu[1]) : X(0);
-    art.appendChild(s("line", { x1: playhead, y1: 60, x2: playhead, y2: 260, stroke: C.accent, "stroke-opacity": 0.7, "stroke-dasharray": "3 3" }));
+    addTxt(art, 20, 422, "CPU enqueues all four kernels by 10.6 ms; the GPU spends 55.4 ms executing.", { size: 8.5, fill: C.dim });
+    addTxt(art, 20, 438, "HBM bytes are derived from tensor shapes; timing comes from the captured T4 profile.", { size: 8.5, fill: C.dim });
 
-    svgBtn(art, 20, 446, 100, naivePlaying ? "⏸ Pause" : "▶ Play", () => { toggleNaive(); });
-    svgBtn(art, 130, 446, 90, "▶ Step", () => { stepNaive(); });
-    svgBtn(art, 230, 446, 90, "↺ Reset", () => { resetNaive(); });
-    txt(340, 463, "step " + naiveStep + " / 4", { size: 9.5, fill: C.dim, mono: true });
+    // Controls.
+    svgBtn(art, 20, 456, 100, naivePlaying ? "⏸ Pause" : "▶ Play", () => { toggleNaive(); });
+    svgBtn(art, 130, 456, 90, "▶ Step", () => { stepNaive(); });
+    svgBtn(art, 230, 456, 90, "↺ Reset", () => { resetNaive(); });
+    addTxt(art, 336, 473, "step " + naiveStep + " / 4", { size: 9.5, fill: C.dim, mono: true });
   }
+
+  /* ------------------------------ section 4 ------------------------------ */
 
   function drawFused(art: SVGGElement): void {
     const total = 27.1;
-    const x0 = 150;
-    const x1 = 680;
-    const X = (ms: number): number => x0 + (ms / total) * (x1 - x0);
-    const W = (ms: number): number => (ms / total) * (x1 - x0);
-    const band = (x: number, y: number, w: number, color: string, label: string, h = 16, fontSize = 7.5): void => {
-      art.appendChild(s("rect", { x, y, width: w, height: h, rx: 3, fill: color, "fill-opacity": 0.24, stroke: color, "stroke-opacity": 0.85 }));
-      const baseline = h <= 14 ? y + h - 3.5 : y + h / 2 + 2.7;
-      txt(x + 5, baseline, label, { size: fontSize, fill: color, mono: true });
+    const x0 = 148;
+    const x1 = 682;
+    const span = x1 - x0;
+    const X = (ms: number): number => x0 + (ms / total) * span;
+    const W = (ms: number): number => (ms / total) * span;
+    const reduced = prefersReducedMotion();
+
+    // Header.
+    addTxt(art, 20, 22, "fused attention · real Tesla T4 trace", { size: 11, weight: 700, fill: C.fg });
+    addTxt(art, 20, 38, "torch 2.11.0+cu130 · B=4 H=8 N=4096 D=64 · FP16", { size: 8.5, fill: C.dim });
+    addTxt(art, 698, 22, "wall 27.1 ms · 18.9 ms GPU", { size: 8.5, fill: C.teal, anchor: "end", mono: true });
+    addTxt(art, 698, 38, "64 MiB peak · 1 kernel · no S/P", { size: 8.5, fill: C.fg, anchor: "end", mono: true });
+
+    // Timeline card matching §3.
+    panelCard(art, 20, 48, 680, 174, "", C.dim);
+
+    const ticks = [0, 9, 18, 27.1];
+    art.appendChild(s("line", { x1: x0, y1: 68, x2: x1, y2: 68, stroke: C.line, "stroke-opacity": 0.85 }));
+    ticks.forEach((ms) => {
+      const tx = X(ms);
+      art.appendChild(s("line", { x1: tx, y1: 66, x2: tx, y2: 214, stroke: C.line, "stroke-opacity": 0.32, "stroke-dasharray": "2 3" }));
+      addTxt(art, tx, 62, ms === 27.1 ? "27.1 ms" : ms + " ms", {
+        size: 8,
+        fill: C.dim,
+        anchor: ms === 0 ? "start" : ms === 27.1 ? "end" : "middle",
+        mono: true,
+      });
+    });
+
+    const band = (x: number, y: number, w: number, h: number, color: string, label: string, fontSize = 8): void => {
+      art.appendChild(
+        s("rect", {
+          x,
+          y,
+          width: w,
+          height: h,
+          rx: 3.5,
+          fill: color,
+          "fill-opacity": 0.22,
+          stroke: color,
+          "stroke-opacity": 0.85,
+        }),
+      );
+      addTxt(art, x + 6, y + h / 2 + 3, label, { size: fontSize, fill: C.fg, mono: true });
     };
 
-    txt(20, 24, "fused attention · real trace", { size: 11, weight: 700, fill: C.fg });
-    txt(20, 42, "Tesla T4 · torch 2.11.0+cu130 · B=4 H=8 N=4096 D=64 · FP16", { size: 8, fill: C.dim });
-    txt(688, 24, "18.9 ms GPU · 64 MiB peak", { size: 8, fill: C.teal, anchor: "end" });
-    txt(688, 42, "1 kernel · no S/P", { size: 8, fill: C.fg, anchor: "end" });
+    // Lane 1: CPU.
+    addTxt(art, 34, 87, "CPU", { size: 9, weight: 600, fill: C.dim });
+    band(X(0), 76, W(8.41), 14, C.dim, "launch / setup (8.41 ms)", 7.8);
+    art.appendChild(s("rect", { x: X(8.52), y: 94, width: W(18.58), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
+    addTxt(art, X(8.52) + 4, 108, "CPU waits on GPU", { size: 8, fill: C.dim });
 
-    // Time-axis scale cues.
-    txt(x0, 56, "0 ms", { size: 7, fill: C.dim, mono: true });
-    txt(x1, 56, "27.1 ms", { size: 7, fill: C.dim, anchor: "end", mono: true });
-    art.appendChild(s("line", { x1: x0, y1: 60, x2: x1, y2: 60, stroke: C.line, "stroke-opacity": 0.7 }));
-    art.appendChild(s("line", { x1: x0, y1: 58, x2: x0, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
-    art.appendChild(s("line", { x1: x1, y1: 58, x2: x1, y2: 62, stroke: C.dim, "stroke-opacity": 0.6 }));
-
-    txt(20, 77, "CPU", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(0), 66, W(8.41), C.dim, "launch / setup", 14, 7);
-    art.appendChild(s("rect", { x: X(8.52), y: 83, width: W(18.6), height: 6, rx: 3, fill: C.panel2, stroke: C.line }));
-    txt(X(8.52) + 4, 98, "CPU waits on GPU", { size: 7, fill: C.dim });
-
-    txt(20, 121, "GPU stream", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(8.21), 108, W(18.9), C.teal, "fused SDPA · 18.9 ms", 20, 7.5);
-    txt(X(8.21) + 4, 139, "one kernel", { size: 6.5, fill: C.dim });
-
-    txt(20, 165, "HBM traffic", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(8.21), 149, W(18.9), C.accent, "read Q/K/V · 48 MiB", 13, 7.5);
-    band(X(8.21), 165, W(18.9), C.bad, "write O · 16 MiB", 13, 7.5);
-
-    txt(20, 198, "compute active", { size: 8.5, weight: 700, fill: C.dim });
-    band(X(8.21), 188, W(18.9), C.teal, "1 fused kernel", 13, 7.5);
-
-    txt(20, 224, "HBM buffers", { size: 8.5, weight: 700, fill: C.dim });
-    const buf = (x: number, w: number, label: string, sub: string, color: string, dashed = false): void => {
-      art.appendChild(s("rect", { x, y: 232, width: w, height: 26, rx: 5, fill: dashed ? "none" : color, "fill-opacity": 0.16, stroke: color, "stroke-opacity": 0.7, "stroke-dasharray": dashed ? "4 3" : "0" }));
-      txt(x + 6, 249, label, { size: 8.5, fill: dashed ? C.dim : C.fg, mono: true });
-      txt(x + w - 6, 249, sub, { size: 6.5, fill: color, anchor: "end", mono: true });
-    };
-    buf(150, 58, "Q", "16 MiB", C.accent);
-    buf(214, 58, "K", "16 MiB", C.accent);
-    buf(278, 58, "V", "16 MiB", C.accent);
-    buf(342, 118, "S / P", "not materialized", C.bad, true);
-    buf(466, 58, "O", "16 MiB", C.ok);
-
-    art.appendChild(s("rect", { x: 20, y: 276, width: 680, height: 112, rx: 9, fill: C.panel, "fill-opacity": 0.55, stroke: C.teal, "stroke-opacity": 0.5 }));
-    txt(34, 298, "what the fused kernel buys", { size: 10.5, weight: 700, fill: C.teal });
-    txt(34, 316, "naive: 55.4 ms GPU · 2.22 GB peak · ~6.1 GiB HBM traffic", { size: 8.5, fill: C.dim });
-    txt(34, 334, "fused: 18.9 ms GPU · 64 MiB peak · ~64 MiB HBM traffic", { size: 8.5, fill: C.fg });
-    txt(34, 352, "2.9× less GPU time · 34× lower peak · ~97× less traffic", { size: 9, weight: 700, fill: C.ok });
-    txt(34, 370, "PyTorch efficient attention on SM75 — not FlashAttention; true FA needs SM80+.", { size: 8, fill: C.warn });
-    txt(20, 414, "The full N×N scores and probabilities never exist; the kernel keeps tiles on chip.", { size: 8, fill: C.dim });
-  }
-
-  function tileStats(kMax: number): { m: number; l: number; o: number } {
-    let m = -Infinity;
-    let l = 0;
-    let o = 0;
-    for (let j = 0; j <= kMax; j++) {
-      if (causal && j > 0) continue;
-      const score = SCORES[0][j];
-      const mNew = Math.max(m, score);
-      const scale = m === -Infinity ? 0 : Math.exp(m - mNew);
-      const p = Math.exp(score - mNew);
-      l = l * scale + p;
-      o = o * scale + p * VALUES[j][0];
-      m = mNew;
-    }
-    return { m, l, o };
-  }
-
-  function stopTile(): void {
-    if (tileTimer !== null) {
-      window.clearTimeout(tileTimer);
-      tileTimer = null;
-    }
-    if (tileRaf !== null) {
-      window.cancelAnimationFrame(tileRaf);
-      tileRaf = null;
-    }
-    tilePlaying = false;
-  }
-
-  function tickTile(now: number): void {
-    tileRaf = null;
-    if (!tilePlaying) return;
-    const dt = Math.min(0.05, (now - tileLast) / 1000);
-    tileLast = now;
-    tilePhase = Math.min(1, tilePhase + dt / MOTION.seconds(MOTION.stepSeconds));
-    if (tilePhase >= 1) {
-      tilePhase = 1;
-      if (tileStep >= 3) tileDone[tileQ] = true;
-      if (tileSingle) {
-        tileSingle = false;
-        tilePlaying = false;
-      } else if (tileStep < 3) {
-        tileStep += 1;
-        tilePhase = 0;
-      } else {
-        tileDone[tileQ] = true;
-        if (tileQ < 3) {
-          tileQ += 1;
-          tileStep = 1;
-          tilePhase = 0;
-        } else {
-          tilePlaying = false;
-        }
+    // Lane 2: GPU stream with subtle on-chip tile pulse.
+    addTxt(art, 34, 128, "GPU stream", { size: 9, weight: 600, fill: C.dim });
+    const gpuX = X(8.21);
+    const gpuW = W(18.89);
+    band(gpuX, 115, gpuW, 22, C.teal, "fused SDPA · 18.9 ms (one kernel)", 8.2);
+    // Subtle tile notches inside the right half of the fused GPU bar + calm ambient bead.
+    const tileTrackX0 = gpuX + 216;
+    const tileTrackX1 = gpuX + gpuW - 12;
+    if (tileTrackX1 - tileTrackX0 > 60) {
+      for (let t = 0; t < 5; t++) {
+        const nx = lerp(tileTrackX0, tileTrackX1, t / 4);
+        art.appendChild(s("circle", { cx: nx, cy: 126, r: 2, fill: C.teal, "fill-opacity": 0.45 }));
+      }
+      art.appendChild(
+        s("line", {
+          x1: tileTrackX0,
+          y1: 126,
+          x2: tileTrackX1,
+          y2: 126,
+          stroke: C.teal,
+          "stroke-opacity": 0.35,
+          "stroke-dasharray": "2 3",
+        }),
+      );
+      if (!reduced) {
+        const bx = lerp(tileTrackX0, tileTrackX1, fusedAmbient);
+        const fade = Math.min(1, Math.min(fusedAmbient / 0.14, (1 - fusedAmbient) / 0.14));
+        bead(art, bx, 126, C.teal, 2.8, fade * 0.9);
       }
     }
-    renderSection(4);
-    if (tilePlaying && (io === null || visible.has(4))) tileRaf = window.requestAnimationFrame(tickTile);
+
+    // Lane 3: HBM traffic (E3 fix).
+    addTxt(art, 34, 165, "HBM traffic", { size: 9, weight: 600, fill: C.dim });
+    band(gpuX, 146, gpuW, 14, C.accent, "stream Q/K/V tiles (48 MiB tensors; K/V re-read per Q tile)", 7.6);
+    band(gpuX, 163, gpuW, 14, C.ok, "write O · 16 MiB", 7.8);
+
+    // Lane 4: Compute active.
+    addTxt(art, 34, 199, "compute active", { size: 9, weight: 600, fill: C.dim });
+    band(gpuX, 188, gpuW, 15, C.teal, "1 fused kernel · tiles stay on chip", 8);
+
+    // HBM buffers card.
+    panelCard(art, 20, 230, 680, 66, "HBM buffers", C.dim);
+    art.appendChild(
+      s("rect", {
+        x: 516,
+        y: 237,
+        width: 170,
+        height: 18,
+        rx: 9,
+        fill: C.ok,
+        "fill-opacity": 0.14,
+        stroke: C.ok,
+        "stroke-opacity": 0.55,
+      }),
+    );
+    addTxt(art, 601, 249, "64 MiB peak · no N×N S/P", { size: 8.2, fill: C.ok, anchor: "middle", mono: true, weight: 600 });
+
+    const buf = (x: number, w: number, label: string, sub: string, color: string, dashed = false): void => {
+      art.appendChild(
+        s("rect", {
+          x,
+          y: 260,
+          width: w,
+          height: 26,
+          rx: 6,
+          fill: dashed ? "none" : color,
+          "fill-opacity": 0.16,
+          stroke: color,
+          "stroke-opacity": dashed ? 0.65 : 0.85,
+          "stroke-dasharray": dashed ? "4 3" : "0",
+        }),
+      );
+      addTxt(art, x + 8, 276.5, label, { size: 9, weight: 700, fill: dashed ? C.dim : C.fg, mono: true });
+      addTxt(art, x + w - 8, 276.5, sub, { size: 8, fill: color, anchor: "end", mono: true });
+    };
+    buf(34, 84, "Q", "16 MiB", C.accent);
+    buf(126, 84, "K", "16 MiB", C.accent);
+    buf(218, 84, "V", "16 MiB", C.accent);
+    buf(310, 288, "S / P", "not materialized in HBM", C.bad, true);
+    buf(606, 80, "O", "16 MiB", C.ok);
+
+    // Comparison card (E3 & E4 fix).
+    panelCard(art, 20, 306, 680, 114, "what the fused kernel buys", C.teal, { stroke: C.teal, strokeOpacity: 0.5 });
+    addTxt(art, 34, 344, "naive: 55.4 ms GPU · 2.22 GB peak · ~6.1 GiB tensor HBM I/O · O(N²)", { size: 8.8, fill: C.dim, mono: true });
+    addTxt(art, 34, 364, "fused: 18.9 ms GPU · 64 MiB peak · 64 MiB footprint · Θ(N²d²/M) tiled I/O", { size: 8.8, fill: C.fg, mono: true });
+    addTxt(art, 34, 386, "2.9× less GPU time · 33× lower peak · no N×N S/P in HBM", { size: 9.5, weight: 700, fill: C.ok });
+    addTxt(art, 34, 406, "PyTorch efficient attention on SM75 — not FlashAttention; true FA needs SM80+.", { size: 8.5, fill: C.warn });
+
+    addTxt(art, 20, 440, "The full N×N scores and probabilities never exist; the kernel keeps tiles on chip.", { size: 8.5, fill: C.dim });
+  }
+
+  /* ------------------------------ section 5 ------------------------------ */
+
+  function stopTile(): void {
+    tilePlaying = false;
+    tileSingle = false;
   }
 
   function toggleTile(): void {
@@ -1309,18 +2405,25 @@ const flash: SceneFactory = (host) => {
       renderSection(4);
       return;
     }
-    if (tileStep >= 3 && tileQ >= 3) {
+    if (tileStep >= 3 && tileQ >= 3 && tilePhase >= 1) {
       tileQ = 0;
-      tileDone.fill(false);
+      tileDone = [false, false, false, false];
       tileStep = 0;
     }
-    if (tileStep === 0) tileStep = 1;
-    tilePhase = 0;
+    if (tileStep === 0 || tilePhase >= 1) {
+      if (tileStep >= 3) {
+        tileDone[tileQ] = true;
+        tileQ = (tileQ + 1) % 4;
+        tileStep = 1;
+      } else {
+        tileStep += 1;
+      }
+      tilePhase = 0;
+    }
     tileSingle = false;
     tilePlaying = true;
-    tileLast = performance.now();
-    tileRaf = window.requestAnimationFrame(tickTile);
     renderSection(4);
+    ensureLoop();
   }
 
   function stepTileOnce(): void {
@@ -1332,7 +2435,7 @@ const flash: SceneFactory = (host) => {
         tileStep = 1;
       } else {
         tileQ = 0;
-        tileDone.fill(false);
+        tileDone = [false, false, false, false];
         tileStep = 1;
       }
     } else if (tileStep === 0) {
@@ -1343,21 +2446,22 @@ const flash: SceneFactory = (host) => {
     tilePhase = 0;
     tileSingle = true;
     tilePlaying = true;
-    tileLast = performance.now();
-    tileRaf = window.requestAnimationFrame(tickTile);
+    renderSection(4);
+    ensureLoop();
+  }
+
+  function resetTile(): void {
+    stopTile();
+    tileQ = 0;
+    tileDone = [false, false, false, false];
+    tileStep = 0;
+    tilePhase = 0;
     renderSection(4);
   }
 
   function drawTiling(art: SVGGElement): void {
-    const scoresByQ = [
-      [-0.68, -1.14, 0.34],
-      [0.12, -0.40, 0.80],
-      [0.20, -0.10, 0.45],
-      [-0.30, 0.10, 0.05],
-    ];
-    const vals = VALUES.slice(0, 3);
     const q = tileQ;
-    const scores = scoresByQ[q];
+    const scores = TILE_SCORES_BY_Q[q];
     const stats = (n: number): { m: number; l: number; o: number[] } => {
       let m = -Infinity;
       let l = 0;
@@ -1367,247 +2471,618 @@ const flash: SceneFactory = (host) => {
         const sc = m === -Infinity ? 0 : Math.exp(m - mNew);
         const w = Math.exp(scores[j] - mNew);
         l = l * sc + w;
-        for (let d = 0; d < 3; d++) o[d] = o[d] * sc + w * vals[j][d];
+        for (let d = 0; d < 3; d++) o[d] = o[d] * sc + w * TILE_VALUES[j][d];
         m = mNew;
       }
       return { m, l, o };
     };
+
     const old = stats(1);
     const cur = stats(2);
-    const pNew = Math.exp(scores[2] - cur.m);
-    const ph = Math.min(1, Math.max(0, tilePhase));
-    const ease = MOTION.ease(ph);
-    const seg = (a: number, b: number): number => MOTION.segment(ph, a, b);
-    const stateT = tileStep === 2 ? ease : tileStep >= 3 ? 1 : 0;
-    const pT = tileStep === 2 ? ease : tileStep >= 3 ? 1 : 0;
-    const oT = tileStep >= 3 ? seg(0.62, 1) : 0;
-    const qy = 78 + q * 50;
-    const mDisp = old.m + (cur.m - old.m) * stateT;
-    const lDisp = old.l + (cur.l - old.l) * stateT;
-    const lo = Math.min(...scores);
-    const hi = Math.max(...scores);
-    const chip = (cx: number, cy: number, label: string, color: string, opacity = 1, w = 40, h = 20): void => {
-      if (opacity <= 0.02) return;
-      art.appendChild(s("rect", { x: cx - w / 2, y: cy - h / 2, width: w, height: h, rx: 5, fill: color, "fill-opacity": 0.1 + 0.16 * opacity, stroke: color, "stroke-opacity": 0.7 * opacity }));
-      txt(cx, cy + 3.5, label, { anchor: "middle", size: 7.2, fill: color, mono: true });
-    };
+    const sNew = scores[2];
+    const alpha = Math.exp(old.m - cur.m);
+    const pNew = Math.exp(sNew - cur.m);
+
+    const ph = clamp01(tilePhase);
+    const stateT = tileStep === 2 ? segmentEase(ph, 0.25, 0.92) : tileStep >= 3 ? 1 : 0;
+    const pT = tileStep === 2 ? segmentEase(ph, 0.35, 0.95) : tileStep >= 3 ? 1 : 0;
+    const oT = tileStep === 3 ? segmentEase(ph, 0.62, 1.0) : 0;
+
+    const mDisp = lerp(old.m, cur.m, stateT);
+    const lDisp = lerp(old.l, cur.l, stateT);
+    const lo = Math.min(...scores) - 0.1;
+    const hi = Math.max(...scores) + 0.1;
     const active = (n: number): boolean => tileStep === n;
 
-    txt(20, 24, "one new K/V · online softmax in three steps", { size: 10.5, weight: 700, fill: C.fg });
-    txt(20, 42, "Q·K → s  ·  s + (m, ℓ) → p  ·  p, ℓ, V → O", { size: 8, fill: C.dim });
+    const qys = [92, 162, 232, 302];
+    const qCy = qys[q] + 21;
 
-    // Q loop on the left, one output row per Q on the right.
-    for (let i = 0; i < 4; i++) {
+    // Header + 3 stage pills.
+    addTxt(art, 20, 22, "one new K/V · online softmax in three steps", { size: 10.5, weight: 700, fill: C.fg });
+    addTxt(art, 20, 38, "HBM streams Kₙ, Vₙ  ·  on-chip SRAM updates m, ℓ, α, p, and rescales Õ", { size: 8.5, fill: C.dim });
+    stagePill(art, 374, 12, 102, "1  sₙ=q·kₙ/√d", tileStep === 1, tileStep > 1, C.warn);
+    stagePill(art, 482, 12, 104, "2  update m,ℓ,p", tileStep === 2, tileStep > 2, C.teal);
+    stagePill(art, 592, 12, 108, "3  rescale Õ+pV", tileStep === 3, false, C.purple);
+
+    // Column 1: HBM · Q tiles.
+    panelCard(art, 20, 54, 102, 368, "HBM · Q", C.accent);
+    qys.forEach((y, i) => {
       const isActive = i === q;
       const done = tileDone[i];
-      const on = isActive || done;
-      const y = 78 + i * 50;
-      art.appendChild(s("rect", { x: 30, y, width: 70, height: 30, rx: 6, fill: isActive ? C.accent : C.panel2, "fill-opacity": isActive ? 0.18 : 0.5, stroke: isActive ? C.accent : C.line, "stroke-width": isActive ? 1.6 : 1 }));
-      txt(65, y + 19, "Q" + i, { anchor: "middle", size: 10, weight: 700, fill: on ? C.fg : C.dim, mono: true });
+      if (isActive) {
+        art.appendChild(
+          s("rect", {
+            x: 31,
+            y: y - 3,
+            width: 80,
+            height: 48,
+            rx: 9,
+            fill: "none",
+            stroke: C.accent,
+            "stroke-width": 1.4,
+            "stroke-opacity": 0.55,
+            filter: glowUrl(),
+          }),
+        );
+      }
+      art.appendChild(
+        s("rect", {
+          x: 34,
+          y,
+          width: 74,
+          height: 42,
+          rx: 7,
+          fill: isActive ? C.accent : C.panel2,
+          "fill-opacity": isActive ? 0.2 : 0.55,
+          stroke: isActive ? C.accent : C.line,
+          "stroke-width": isActive ? 1.5 : 1,
+        }),
+      );
+      tex(art, 71, y + 25, "Q_" + i, {
+        size: 11.5,
+        align: "center",
+        weight: 700,
+        color: isActive || done ? C.fg : C.dim,
+      });
+    });
+    addTxt(art, 71, 404, "outer Q loop", { size: 8.5, fill: C.dim, anchor: "middle" });
+
+    // Column 2: On-chip SRAM.
+    panelCard(art, 138, 54, 434, 368, "On-chip SRAM · fused kernel", C.teal, { stroke: C.teal, strokeOpacity: 0.45 });
+    addTxt(art, 558, 73, "state for Q" + q, { size: 8.8, fill: C.accent, anchor: "end", mono: true, weight: 600 });
+
+    // Column 3: On-chip accumulator Õ -> final O written once to HBM.
+    panelCard(art, 588, 54, 112, 368, "Õ (on chip) → O", C.purple, { labelX: 598 });
+    qys.forEach((y, i) => {
+      const isActive = i === q;
+      const done = tileDone[i];
       const fill = done ? 1 : isActive ? oT : 0;
-      art.appendChild(s("rect", { x: 590, y, width: 100, height: 30, rx: 6, fill: fill > 0 ? C.purple : C.panel2, "fill-opacity": fill > 0 ? 0.12 + 0.22 * fill : 0.5, stroke: fill > 0 ? C.purple : C.line, "stroke-width": isActive ? 1.5 : 1 }));
-      txt(640, y + 19, done ? "O ✓" : "O", { anchor: "middle", size: 10, weight: 700, fill: fill > 0 ? C.fg : C.dim, mono: true });
-    }
-    txt(30, 267, "Q loop", { size: 7.5, fill: C.dim });
-    txt(590, 267, "one O per Q", { size: 7.5, fill: C.dim });
-
-    // The new K/V tile.
-    art.appendChild(s("rect", { x: 350, y: 62, width: 90, height: 30, rx: 6, fill: C.ok, "fill-opacity": tileStep >= 1 ? 0.22 : 0.12, stroke: C.ok }));
-    txt(395, 81, "K new", { anchor: "middle", size: 10, weight: 700, fill: C.fg, mono: true });
-    art.appendChild(s("rect", { x: 350, y: 382, width: 90, height: 30, rx: 6, fill: C.purple, "fill-opacity": 0.18, stroke: C.purple }));
-    txt(395, 401, "V new", { anchor: "middle", size: 10, weight: 700, fill: C.fg, mono: true });
-
-    // Step 1 · Q and the new K meet and form one logit.
-    if (tileStep === 1) {
-      const fade = Math.max(0, 1 - (ph - 0.7) / 0.2);
-      const qS = { x: 65, y: qy + 15 };
-      const qp = { x: qS.x + (395 - qS.x) * ease, y: qS.y + (150 - qS.y) * ease };
-      chip(qp.x, qp.y, "Q", C.accent, fade, 30, 18);
-      const kp = { x: 395, y: 85 + (145 - 85) * ease };
-      chip(kp.x, kp.y, "K", C.ok, fade, 30, 18);
-      if (ph > 0.55) {
-        const burst = Math.min(1, (ph - 0.55) / 0.3);
-        art.appendChild(s("circle", { cx: 395, cy: 150, r: 7 + 18 * burst, fill: "none", stroke: C.warn, "stroke-opacity": 0.55 * (1 - burst) }));
+      if (isActive && oT > 0.15) {
+        art.appendChild(
+          s("rect", {
+            x: 599,
+            y: y - 3,
+            width: 90,
+            height: 48,
+            rx: 9,
+            fill: "none",
+            stroke: C.purple,
+            "stroke-width": 1.5,
+            "stroke-opacity": 0.65 * oT,
+            filter: glowUrl(),
+          }),
+        );
       }
-      if (ph > 0.45) chip(395, 150, "s", C.warn, Math.min(1, (ph - 0.45) / 0.3), 40, 20);
-      if (ph > 0.45) txt(430, 146, "logit", { size: 8, fill: C.warn });
+      art.appendChild(
+        s("rect", {
+          x: 602,
+          y,
+          width: 84,
+          height: 42,
+          rx: 7,
+          fill: fill > 0.02 ? C.purple : C.panel2,
+          "fill-opacity": fill > 0.02 ? 0.12 + 0.18 * fill : 0.55,
+          stroke: fill > 0.02 ? C.purple : isActive ? C.purple : C.line,
+          "stroke-opacity": fill > 0.02 ? 0.9 : isActive ? 0.45 : 0.75,
+          "stroke-width": isActive ? 1.4 : 1,
+        }),
+      );
+      tex(art, 644, y + 25, done ? "O_" + i + " ✓" : "Õ_" + i, {
+        size: 11,
+        align: "center",
+        weight: 700,
+        color: fill > 0.05 || isActive ? C.fg : C.dim,
+      });
+    });
+
+    // Final normalization indicator pill inside right HBM card.
+    const normLit = tileDone[q] || (tileStep === 3 && ph > 0.72);
+    art.appendChild(
+      s("rect", {
+        x: 598,
+        y: 358,
+        width: 92,
+        height: 24,
+        rx: 6,
+        fill: normLit ? C.ok : C.panel2,
+        "fill-opacity": normLit ? 0.16 : 0.55,
+        stroke: normLit ? C.ok : C.line,
+        "stroke-opacity": normLit ? 0.8 : 0.7,
+      }),
+    );
+    tex(art, 644, 374, "O = Õ / ℓ", {
+      size: 9.2,
+      align: "center",
+      color: normLit ? C.ok : C.dim,
+      weight: 600,
+    });
+    addTxt(art, 644, 398, "divide once →", { size: 8, fill: C.dim, anchor: "middle" });
+    addTxt(art, 644, 410, "write O to HBM", { size: 8, fill: C.dim, anchor: "middle" });
+
+    // K_new tile inside SRAM top-left.
+    const kLit = tileStep >= 1;
+    art.appendChild(
+      s("rect", {
+        x: 158,
+        y: 86,
+        width: 112,
+        height: 36,
+        rx: 7,
+        fill: C.ok,
+        "fill-opacity": kLit ? 0.2 : 0.1,
+        stroke: C.ok,
+        "stroke-opacity": kLit ? 0.88 : 0.48,
+      }),
+    );
+    tex(art, 214, 108, "K_{new}", { size: 11, align: "center", weight: 700, color: C.fg });
+    addTxt(art, 214, 135, "streamed from HBM", { size: 8, fill: C.dim, anchor: "middle" });
+
+    // Dot-product / logit s_n node inside SRAM top-right.
+    const sPop = tileStep > 1 ? 1 : tileStep === 1 ? segmentEase(ph, 0.5, 0.85) : 0;
+    const sLit = sPop > 0.05;
+    art.appendChild(
+      s("rect", {
+        x: 344,
+        y: 84,
+        width: 210,
+        height: 40,
+        rx: 8,
+        fill: sLit ? C.warn : C.panel2,
+        "fill-opacity": sLit ? 0.16 * sPop : 0.55,
+        stroke: sLit ? C.warn : C.line,
+        "stroke-opacity": sLit ? 0.88 : 0.75,
+      }),
+    );
+    tex(art, 358, 108, "s_n = q·k_n/√d", { size: 9.2, color: sLit ? C.fg : C.dim });
+    const sSign = sNew >= 0 ? "+" : "";
+    addTxt(art, 542, 109, sLit ? sSign + sNew.toFixed(2) : "—", {
+      anchor: "end",
+      size: 10.5,
+      weight: 700,
+      fill: sLit ? C.warn : C.dim,
+      mono: true,
+    });
+    if (tileStep === 1 && sPop > 0.1 && sPop < 0.96) {
+      art.appendChild(
+        s("circle", {
+          cx: 449,
+          cy: 104,
+          r: 10 + 18 * sPop,
+          fill: "none",
+          stroke: C.warn,
+          "stroke-opacity": 0.48 * (1 - sPop),
+        }),
+      );
     }
 
-    // Persistent per-Q state: m, ℓ and p are the only values carried between tiles.
-    art.appendChild(s("rect", { x: 20, y: 278, width: 316, height: 136, rx: 8, fill: C.panel, "fill-opacity": 0.5, stroke: C.line }));
-    txt(34, 295, "state for Q" + q, { size: 8.5, weight: 700, fill: C.dim });
-
-    const newDim = stateT > 0.02;
-
-    // m row
-    txt(34, 315, "m", { size: 8.5, fill: C.accent, mono: true });
-    txt(48, 315, "running max", { size: 7.5, fill: C.dim });
-    txt(274, 315, old.m.toFixed(2), { anchor: "end", size: 7.5, fill: C.dim, mono: true });
-    txt(282, 315, "→", { anchor: "middle", size: 7.5, fill: C.dim });
-    txt(324, 315, cur.m.toFixed(2), { anchor: "end", size: 8, fill: newDim ? C.accent : C.dim, mono: true });
-    art.appendChild(s("rect", { x: 34, y: 321, width: 290, height: 7, rx: 3.5, fill: C.panel2, stroke: C.line }));
-    const mPos = 34 + 290 * (hi === lo ? 1 : (mDisp - lo) / (hi - lo));
-    art.appendChild(s("circle", { cx: mPos, cy: 324.5, r: 4, fill: C.accent }));
-
-    // ℓ row
-    txt(34, 349, "ℓ", { size: 8.5, fill: C.teal, mono: true });
-    txt(48, 349, "running denominator", { size: 7.5, fill: C.dim });
-    txt(274, 349, old.l.toFixed(2), { anchor: "end", size: 7.5, fill: C.dim, mono: true });
-    txt(282, 349, "→", { anchor: "middle", size: 7.5, fill: C.dim });
-    txt(324, 349, cur.l.toFixed(2), { anchor: "end", size: 8, fill: newDim ? C.teal : C.dim, mono: true });
-    art.appendChild(s("rect", { x: 34, y: 355, width: 290, height: 7, rx: 3.5, fill: C.panel2, stroke: C.line }));
-    const lFillW = Math.max(2, 290 * (lDisp / Math.max(old.l, cur.l)));
-    const lEnd = 34 + lFillW;
-    art.appendChild(s("rect", { x: 34, y: 355, width: lFillW, height: 7, rx: 3.5, fill: C.teal, "fill-opacity": 0.85 }));
-
-    // p row
-    txt(34, 383, "p", { size: 8.5, fill: C.ok, mono: true });
-    txt(48, 383, "new weight", { size: 7.5, fill: C.dim });
-    txt(324, 383, pT > 0.05 ? pNew.toFixed(2) : "—", { anchor: "end", size: 8, fill: C.ok, mono: true });
-    art.appendChild(s("rect", { x: 34, y: 389, width: 250, height: 7, rx: 3.5, fill: C.panel2, stroke: C.line }));
-    art.appendChild(s("rect", { x: 34, y: 389, width: Math.max(2, 250 * pNew * pT), height: 7, rx: 3.5, fill: C.ok, "fill-opacity": 0.85 }));
-
-    // Step 2 · the logit enters the state; m and ℓ update; p appears.
-    if (tileStep === 2) {
-      const lx = 395 + (296 - 395) * ease;
-      const ly = 150 + (296 - 150) * ease;
-      chip(lx, ly, "s", C.warn, 1 - ease, 40);
-      // s feeds the two running values: a dot travels down each row as it updates.
-      const flow = seg(0.4, 0.95);
-      if (flow > 0 && flow < 1) {
-        art.appendChild(s("circle", { cx: 296 + (mPos - 296) * flow, cy: 296 + (324.5 - 296) * flow, r: 3.5, fill: C.accent, "fill-opacity": 0.9 }));
-        art.appendChild(s("circle", { cx: 296 + (lEnd - 296) * flow, cy: 296 + (358.5 - 296) * flow, r: 3.5, fill: C.teal, "fill-opacity": 0.9 }));
-      }
-      const pulse = 1 - Math.abs(0.5 - Math.min(1, ph)) * 2;
-      if (ph < 1) {
-        art.appendChild(s("circle", { cx: mPos, cy: 324.5, r: 3 + 4 * pulse, fill: "none", stroke: C.accent, "stroke-opacity": 0.35 + 0.3 * pulse }));
-        art.appendChild(s("circle", { cx: lEnd, cy: 358.5, r: 3 + 4 * pulse, fill: "none", stroke: C.teal, "stroke-opacity": 0.35 + 0.3 * pulse }));
-      }
-      if (ph > 0.5) chip(310, 393, "p", C.ok, Math.min(1, (ph - 0.5) / 0.25), 24, 16);
-    }
-
-    // Step 3 · p, ℓ and the new V all flow into the O for this Q.
-    // p·V is the new numerator; ℓ is the denominator that normalizes the accumulated O.
-    if (tileStep === 3) {
-      const target = { x: 640, y: qy + 15 };
-      const p0 = { x: 336, y: 393 };
-      const l0 = { x: 336, y: 358 };
-      const v0 = { x: 395, y: 397 };
-      const pT3 = seg(0.02, 0.62);
-      const vT3 = seg(0.10, 0.70);
-      const lT3 = seg(0.38, 0.94);
-      const guide = (a: { x: number; y: number }, col: string): void => {
-        art.appendChild(s("line", { x1: a.x, y1: a.y, x2: target.x, y2: target.y, stroke: col, "stroke-opacity": 0.16, "stroke-dasharray": "3 4" }));
+    // Step 1 flows: Q_q -> s_n (routed cleanly under K_new along y=144) and K_new -> s_n.
+    if (tileStep === 0 || tileStep === 1) {
+      const f1 = tileStep === 1 ? segmentEase(ph, 0.0, 0.58) : 0;
+      const isStep1 = tileStep === 1;
+      const qRouteD =
+        "M 108 " +
+        qCy.toFixed(1) +
+        " C 130 " +
+        qCy.toFixed(1) +
+        ", 128 144, 148 144 L 286 144 C 314 144, 312 114, 342 114";
+      const qRouteAttrs: Record<string, string | number> = {
+        d: qRouteD,
+        fill: "none",
+        stroke: C.accent,
+        "stroke-width": isStep1 ? 1.6 : 1,
+        "stroke-opacity": isStep1 ? 0.78 : 0.24,
+        "stroke-linecap": "round",
+        "marker-end": isStep1 ? mid("a") : mid("d"),
       };
-      guide(p0, C.ok);
-      guide(l0, C.teal);
-      guide(v0, C.purple);
-      const move = (a: { x: number; y: number }, t: number): { x: number; y: number } => ({ x: a.x + (target.x - a.x) * t, y: a.y + (target.y - a.y) * t });
-      const p1 = move(p0, pT3);
-      const l1 = move(l0, lT3);
-      const v1 = move(v0, vT3);
-      chip(p1.x, p1.y, "p", C.ok, 1 - pT3 * pT3 * pT3, 22, 18);
-      chip(l1.x, l1.y, "ℓ", C.teal, 1 - lT3 * lT3 * lT3, 22, 18);
-      chip(v1.x, v1.y, "V", C.purple, 1 - vT3 * vT3 * vT3, 22, 18);
+      if (!isStep1) qRouteAttrs["stroke-dasharray"] = "3 3";
+      art.appendChild(s("path", qRouteAttrs));
+      if (isStep1 && f1 > 0.02 && f1 < 0.98) {
+        const lenA = Math.hypot(40, 144 - qCy) + 12;
+        const lenB = 138;
+        const lenC = 68;
+        const totalLen = lenA + lenB + lenC;
+        const dist = f1 * totalLen;
+        let pt: Pt;
+        if (dist <= lenA) {
+          pt = cubicPoint({ x: 108, y: qCy }, { x: 130, y: qCy }, { x: 128, y: 144 }, { x: 148, y: 144 }, dist / lenA);
+        } else if (dist <= lenA + lenB) {
+          pt = { x: lerp(148, 286, (dist - lenA) / lenB), y: 144 };
+        } else {
+          pt = cubicPoint({ x: 286, y: 144 }, { x: 314, y: 144 }, { x: 312, y: 114 }, { x: 342, y: 114 }, (dist - lenA - lenB) / lenC);
+        }
+        const fade = Math.min(1, Math.min(f1 / 0.14, (1 - f1) / 0.14));
+        bead(art, pt.x, pt.y, C.accent, 3.1, fade * 0.92);
+      }
+      quadPath(
+        art,
+        { x: 270, y: 100 },
+        { x: 306, y: 90 },
+        { x: 342, y: 98 },
+        {
+          stroke: C.ok,
+          width: isStep1 ? 1.6 : 1,
+          opacity: isStep1 ? 0.8 : 0.28,
+          dash: isStep1 ? undefined : "3 3",
+          markerEnd: isStep1 ? mid("g") : mid("d"),
+          beadT: isStep1 ? f1 : undefined,
+          beadR: 3.0,
+        },
+      );
     }
 
-    // Definitions, in plain language.
-    art.appendChild(s("rect", { x: 20, y: 430, width: 330, height: 166, rx: 8, fill: C.panel, "fill-opacity": 0.5, stroke: C.line }));
-    txt(34, 448, "what the letters mean", { size: 8.5, weight: 700, fill: C.dim });
-    txt(34, 470, "m · running max", { size: 8.5, weight: 700, fill: C.accent });
-    txt(34, 484, "the largest logit seen so far", { size: 8, fill: C.dim });
-    txt(34, 496, "subtracting it keeps exp() finite", { size: 8, fill: C.dim });
-    txt(34, 516, "ℓ · running denominator", { size: 8.5, weight: 700, fill: C.teal });
-    txt(34, 530, "sum of exp(s − m) over all K/V so far", { size: 8, fill: C.dim });
-    txt(34, 542, "the divisor that normalizes O at the end", { size: 8, fill: C.dim });
-    txt(34, 562, "p · new weight", { size: 8.5, weight: 700, fill: C.ok });
-    txt(34, 576, "exp(sₙ − mₙ) for the new K/V", { size: 8, fill: C.dim });
-    txt(34, 588, "p/ℓ is its final softmax probability", { size: 8, fill: C.dim });
+    // Middle persistent per-query state box inside SRAM.
+    art.appendChild(
+      s("rect", {
+        x: 156,
+        y: 152,
+        width: 398,
+        height: 186,
+        rx: 9,
+        fill: C.panel2,
+        "fill-opacity": 0.72,
+        stroke: tileStep === 2 ? C.teal : C.line,
+        "stroke-opacity": tileStep === 2 ? 0.75 : 0.85,
+      }),
+    );
+    addTxt(art, 170, 170, "running state (registers / SRAM)", { size: 8.5, weight: 600, fill: C.dim });
+    const newDim = stateT > 0.04;
 
-    // Update formulas, one block per step. The active block is highlighted.
-    art.appendChild(s("rect", { x: 358, y: 430, width: 342, height: 166, rx: 8, fill: C.panel, "fill-opacity": 0.5, stroke: C.line }));
-    txt(370, 448, "update formulas", { size: 8.5, weight: 700, fill: C.dim });
+    // Row A: m · running max.
+    addTxt(art, 170, 194, "m", { size: 9.5, weight: 700, fill: C.accent, mono: true });
+    addTxt(art, 188, 194, "running max", { size: 8.5, fill: C.dim });
+    addTxt(art, 474, 194, old.m.toFixed(2), { anchor: "end", size: 8.5, fill: C.dim, mono: true });
+    addTxt(art, 486, 194, "→", { anchor: "middle", size: 8.5, fill: C.dim });
+    addTxt(art, 540, 194, cur.m.toFixed(2), { anchor: "end", size: 9, weight: 700, fill: newDim ? C.accent : C.dim, mono: true });
+    art.appendChild(s("rect", { x: 170, y: 202, width: 370, height: 8, rx: 4, fill: C.panel, stroke: C.line }));
+    const oldMPos = 170 + 370 * clamp01((old.m - lo) / (hi - lo));
+    const mPos = 170 + 370 * clamp01((mDisp - lo) / (hi - lo));
+    art.appendChild(s("line", { x1: oldMPos, y1: 200, x2: oldMPos, y2: 212, stroke: C.dim, "stroke-width": 1.2, "stroke-opacity": 0.6 }));
+    art.appendChild(s("circle", { cx: mPos, cy: 206, r: 4.5, fill: C.accent }));
+    if (tileStep === 2 && ph > 0.25 && ph < 0.96) {
+      const pulse = 1 - Math.abs(0.6 - ph) * 2;
+      art.appendChild(s("circle", { cx: mPos, cy: 206, r: 5 + 4 * clamp01(pulse), fill: "none", stroke: C.accent, "stroke-opacity": 0.45 }));
+    }
 
-    if (active(1)) art.appendChild(s("rect", { x: 362, y: 456, width: 334, height: 22, rx: 5, fill: C.accent, "fill-opacity": 0.08 }));
-    txt(370, 472, "1", { size: 8, fill: active(1) ? C.accent : C.dim, mono: true });
-    txt(386, 472, "sₙ = q · kₙ / √d", { size: 9, fill: active(1) ? C.fg : C.dim, mono: true });
+    // Row B: α = exp(m_o - m_n) rescale pill.
+    const alphaLit = tileStep >= 2 && (tileStep > 2 || stateT > 0.1);
+    art.appendChild(
+      s("rect", {
+        x: 170,
+        y: 222,
+        width: 370,
+        height: 24,
+        rx: 6,
+        fill: alphaLit ? C.teal : C.panel,
+        "fill-opacity": alphaLit ? 0.14 : 0.55,
+        stroke: alphaLit ? C.teal : C.line,
+        "stroke-opacity": alphaLit ? 0.72 : 0.6,
+      }),
+    );
+    tex(art, 180, 238, "α = exp(m_o − m_n)", { size: 9, color: alphaLit ? C.fg : C.dim, weight: alphaLit ? 600 : 400 });
+    addTxt(art, 530, 238, alphaLit ? "= " + alpha.toFixed(2) : "= —", {
+      anchor: "end",
+      size: 9,
+      weight: 700,
+      fill: alphaLit ? C.teal : C.dim,
+      mono: true,
+    });
 
-    if (active(2)) art.appendChild(s("rect", { x: 362, y: 482, width: 334, height: 54, rx: 5, fill: C.accent, "fill-opacity": 0.08 }));
-    txt(370, 498, "2", { size: 8, fill: active(2) ? C.accent : C.dim, mono: true });
-    txt(386, 498, "mₙ = max(mₒ, sₙ)", { size: 9, fill: active(2) ? C.fg : C.dim, mono: true });
-    txt(386, 514, "p = exp(sₙ − mₙ)", { size: 9, fill: active(2) ? C.fg : C.dim, mono: true });
-    txt(386, 530, "ℓₙ = exp(mₒ − mₙ) · ℓₒ + p", { size: 9, fill: active(2) ? C.fg : C.dim, mono: true });
+    // Row C: ℓ · running denominator.
+    addTxt(art, 170, 268, "ℓ", { size: 9.5, weight: 700, fill: C.teal, mono: true });
+    addTxt(art, 188, 268, "running denominator", { size: 8.5, fill: C.dim });
+    addTxt(art, 474, 268, old.l.toFixed(2), { anchor: "end", size: 8.5, fill: C.dim, mono: true });
+    addTxt(art, 486, 268, "→", { anchor: "middle", size: 8.5, fill: C.dim });
+    addTxt(art, 540, 268, cur.l.toFixed(2), { anchor: "end", size: 9, weight: 700, fill: newDim ? C.teal : C.dim, mono: true });
+    art.appendChild(s("rect", { x: 170, y: 276, width: 370, height: 8, rx: 4, fill: C.panel, stroke: C.line }));
+    const lFillW = Math.max(4, 370 * clamp01(lDisp / Math.max(old.l, cur.l, 2.7)));
+    art.appendChild(s("rect", { x: 170, y: 276, width: lFillW, height: 8, rx: 4, fill: C.teal, "fill-opacity": 0.85 }));
 
-    if (active(3)) art.appendChild(s("rect", { x: 362, y: 540, width: 334, height: 26, rx: 5, fill: C.accent, "fill-opacity": 0.08 }));
-    txt(370, 558, "3", { size: 8, fill: active(3) ? C.accent : C.dim, mono: true });
-    txt(386, 558, "Oₙ = (ℓₒ · exp(mₒ − mₙ) · Oₒ + p · Vₙ) / ℓₙ", { size: 8.4, fill: active(3) ? C.fg : C.dim, mono: true });
-    txt(370, 578, "p is unnormalized; the division by ℓ is the last operation.", { size: 7.5, fill: C.dim });
+    // Row D: p · new unnormalized weight.
+    addTxt(art, 170, 308, "p", { size: 9.5, weight: 700, fill: C.ok, mono: true });
+    tex(art, 188, 308, "exp(s_n − m_n)", { size: 8.6, color: C.dim });
+    addTxt(art, 540, 308, pT > 0.05 ? pNew.toFixed(2) : "—", {
+      anchor: "end",
+      size: 9,
+      weight: 700,
+      fill: pT > 0.05 ? C.ok : C.dim,
+      mono: true,
+    });
+    art.appendChild(s("rect", { x: 170, y: 316, width: 370, height: 8, rx: 4, fill: C.panel, stroke: C.line }));
+    if (pT > 0.02) {
+      art.appendChild(s("rect", { x: 170, y: 316, width: Math.max(4, 370 * pNew * pT), height: 8, rx: 4, fill: C.ok, "fill-opacity": 0.85 }));
+    }
+
+    // Step 2 flow: s_n -> running state box.
+    if (tileStep === 2) {
+      const f2 = segmentEase(ph, 0.0, 0.42);
+      quadPath(
+        art,
+        { x: 449, y: 124 },
+        { x: 449, y: 138 },
+        { x: 449, y: 150 },
+        { stroke: C.warn, width: 1.6, opacity: 0.85, markerEnd: mid("w"), beadT: f2, beadR: 3.0 },
+      );
+    }
+
+    // Bottom strip inside SRAM: V_new and p·V_n merge node.
+    const vLit = tileStep === 3;
+    art.appendChild(
+      s("rect", {
+        x: 158,
+        y: 358,
+        width: 112,
+        height: 36,
+        rx: 7,
+        fill: C.purple,
+        "fill-opacity": vLit ? 0.22 : 0.1,
+        stroke: C.purple,
+        "stroke-opacity": vLit ? 0.9 : 0.48,
+      }),
+    );
+    tex(art, 214, 380, "V_{new}", { size: 11, align: "center", weight: 700, color: C.fg });
+    addTxt(art, 214, 408, "streamed from HBM", { size: 8, fill: C.dim, anchor: "middle" });
+
+    const pvReady = tileStep === 3 ? segmentEase(ph, 0.3, 0.56) : 0;
+    art.appendChild(
+      s("rect", {
+        x: 344,
+        y: 358,
+        width: 196,
+        height: 36,
+        rx: 8,
+        fill: vLit ? C.purple : C.panel2,
+        "fill-opacity": vLit ? 0.1 + 0.14 * pvReady : 0.55,
+        stroke: vLit ? C.purple : C.line,
+        "stroke-opacity": vLit ? 0.85 : 0.7,
+      }),
+    );
+    tex(art, 442, 380, "p · V_n  (new numerator)", {
+      size: 9.2,
+      align: "center",
+      color: vLit ? C.fg : C.dim,
+      weight: vLit ? 600 : 400,
+    });
+
+    // Step 3 flows (FA-2 deferred normalization, E2 fix):
+    //   1) p & V_new -> p·V_n
+    //   2) α = exp(m_o - m_n) rescales existing Õ_q
+    //   3) p·V_n adds into Õ_q
+    if (tileStep === 3) {
+      const mT = segmentEase(ph, 0.0, 0.44);
+      const aT = segmentEase(ph, 0.16, 0.74);
+      const pvT = segmentEase(ph, 0.42, 0.94);
+
+      quadPath(
+        art,
+        { x: 442, y: 326 },
+        { x: 442, y: 342 },
+        { x: 442, y: 356 },
+        { stroke: C.ok, width: 1.5, opacity: 0.8, markerEnd: mid("g"), beadT: mT, beadR: 2.9 },
+      );
+      quadPath(
+        art,
+        { x: 270, y: 376 },
+        { x: 306, y: 376 },
+        { x: 342, y: 376 },
+        { stroke: C.purple, width: 1.5, opacity: 0.8, markerEnd: mid("p"), beadT: mT, beadR: 2.9 },
+      );
+
+      // α rescale flow -> top-left of active Õ_q.
+      cubicPath(
+        art,
+        { x: 540, y: 234 },
+        { x: 572, y: 234 },
+        { x: 568, y: qCy - 7 },
+        { x: 600, y: qCy - 7 },
+        { stroke: C.teal, width: 1.6, opacity: 0.85, markerEnd: mid("t"), beadT: aT, beadR: 3.1 },
+      );
+      // p·V_n accumulate flow -> bottom-left of active Õ_q.
+      cubicPath(
+        art,
+        { x: 540, y: 376 },
+        { x: 576, y: 376 },
+        { x: 568, y: qCy + 7 },
+        { x: 600, y: qCy + 7 },
+        { stroke: C.purple, width: 1.6, opacity: 0.85, markerEnd: mid("p"), beadT: pvT, beadR: 3.1 },
+      );
+      const alphaLabelY = qCy < 234 ? 249 : 224;
+      addTxt(art, 562, alphaLabelY, "×α", { size: 8.2, fill: C.teal, anchor: "middle", mono: true, weight: 700 });
+      addTxt(art, 562, 392, "+pV", { size: 8.2, fill: C.purple, anchor: "middle", mono: true, weight: 700 });
+    }
+
+    // Bottom left card: what the letters mean (E1 fix).
+    panelCard(art, 20, 434, 332, 178, "what the letters mean", C.dim);
+    addTxt(art, 34, 472, "m · running max", { size: 9, weight: 700, fill: C.accent });
+    addTxt(art, 34, 487, "largest logit seen so far; subtracting it keeps exp() finite", { size: 8.3, fill: C.dim });
+    addTxt(art, 34, 513, "ℓ · running denominator", { size: 9, weight: 700, fill: C.teal });
+    addTxt(art, 34, 528, "sum of exp(s − m) over K/V seen so far;", { size: 8.3, fill: C.dim });
+    addTxt(art, 34, 542, "divides Õ once at the end to get O", { size: 8.3, fill: C.dim });
+    addTxt(art, 34, 568, "p · new weight", { size: 9, weight: 700, fill: C.ok });
+    addTxt(art, 34, 583, "exp(sₙ − mₙ) for the new K/V;", { size: 8.3, fill: C.dim });
+    addTxt(art, 34, 597, "p / ℓ is its softmax probability so far", { size: 8.3, fill: C.fg });
+
+    // Bottom right card: update formulas (E2 fix — FA-2 deferred normalization).
+    panelCard(art, 364, 434, 336, 178, "update formulas", C.dim);
+
+    if (active(1)) {
+      art.appendChild(s("rect", { x: 372, y: 460, width: 320, height: 24, rx: 6, fill: C.warn, "fill-opacity": 0.1, stroke: C.warn, "stroke-opacity": 0.4 }));
+    }
+    addTxt(art, 380, 476, "1", { size: 8.5, weight: 700, fill: active(1) ? C.warn : C.dim, mono: true });
+    tex(art, 396, 476, "s_n = q · k_n / √d", { size: 9.5, color: active(1) ? C.fg : C.dim });
+
+    if (active(2)) {
+      art.appendChild(s("rect", { x: 372, y: 488, width: 320, height: 58, rx: 6, fill: C.teal, "fill-opacity": 0.1, stroke: C.teal, "stroke-opacity": 0.4 }));
+    }
+    addTxt(art, 380, 504, "2", { size: 8.5, weight: 700, fill: active(2) ? C.teal : C.dim, mono: true });
+    tex(art, 396, 504, "m_n = max(m_o, s_n)  ·  α = exp(m_o − m_n)", { size: 8.9, color: active(2) ? C.fg : C.dim });
+    tex(art, 396, 522, "p = exp(s_n − m_n)", { size: 9.2, color: active(2) ? C.fg : C.dim });
+    tex(art, 396, 539, "ℓ_n = α · ℓ_o + p", { size: 9.2, color: active(2) ? C.fg : C.dim });
+
+    if (active(3)) {
+      art.appendChild(s("rect", { x: 372, y: 550, width: 320, height: 38, rx: 6, fill: C.purple, "fill-opacity": 0.1, stroke: C.purple, "stroke-opacity": 0.4 }));
+    }
+    addTxt(art, 380, 566, "3", { size: 8.5, weight: 700, fill: active(3) ? C.purple : C.dim, mono: true });
+    tex(art, 396, 566, "Õ_n = α · Õ_o + p · V_n", { size: 9.4, color: active(3) ? C.fg : C.dim });
+    tex(art, 396, 582, "O = Õ / ℓ  (once after the last K/V tile)", { size: 8.5, color: active(3) ? C.teal : C.dim });
+
+    const tileFoot = s("text", { x: 376, y: 603, fill: C.dim, "font-size": 7.7, "font-family": "inherit" });
+    const tf1 = s("tspan");
+    tf1.textContent = "For a B";
+    const tfSub = s("tspan", { dy: "2", "font-size": "6.2" });
+    tfSub.textContent = "c";
+    const tf2 = s("tspan", { dy: "-2" });
+    tf2.textContent = "-wide K/V tile, max/sum are row-wise; divide Õ by ℓ once at end.";
+    tileFoot.append(tf1, tfSub, tf2);
+    art.appendChild(tileFoot);
+
+    // Controls + stage caption.
+    svgBtn(art, 20, 626, 82, "▶ Step", () => { stepTileOnce(); });
+    svgBtn(art, 110, 626, 100, tilePlaying ? "⏸ Pause" : "▶ Run", () => { toggleTile(); });
+    svgBtn(art, 218, 626, 82, "↺ Reset", () => { resetTile(); });
+    addTxt(art, 316, 643, "Q " + (q + 1) + " / 4 · step " + tileStep + " / 3", { size: 9.2, fill: C.dim, mono: true });
 
     const stage = [
-      "Press Step or Run. m, ℓ and O carry over from one key/value tile to the next.",
-      "1 · Form the new logit: sₙ = q · kₙ / √d.",
-      "2 · Update m and ℓ, then form p = exp(sₙ − mₙ).",
-      "3 · p·V accumulates into O; ℓ is the divisor that normalizes it.",
+      "Press Step or Run. m, ℓ, and Õ carry over from one K/V tile to the next.",
+      "1 · Form the new scaled logit: sₙ = q · kₙ / √d.",
+      "2 · Update m and α = exp(mₒ − mₙ), rescale ℓ, and form p = exp(sₙ − mₙ).",
+      "3 · Rescale Õ by α and add p·Vₙ; divide by ℓ once after the final K/V tile.",
     ][tileStep];
-    txt(20, 650, stage, { size: 9.5, fill: C.fg });
-
-    svgBtn(art, 20, 606, 82, "▶ Step", () => { stepTileOnce(); });
-    svgBtn(art, 110, 606, 100, tilePlaying ? "⏸ Pause" : "▶ Run", () => { toggleTile(); });
-    svgBtn(art, 218, 606, 82, "↺ Reset", () => { stopTile(); tileQ = 0; tileDone.fill(false); tileStep = 0; tilePhase = 0; renderSection(4); });
-    txt(318, 622, "Q " + (q + 1) + " / 4 · step " + tileStep + " / 3", { size: 9.2, fill: C.dim, mono: true });
+    addTxt(art, 20, 676, stage, { size: 9.5, fill: C.fg });
   }
 
   /* ------------------------------ section 6 ------------------------------ */
 
   function drawKernels(art: SVGGElement): void {
-    art.appendChild(marker("arw-k", C.dim));
     const versions = [
-      { v: "v1", year: "2022", hw: "A100 · SM80", note: "IO-aware tiling" },
-      { v: "v2", year: "2023", hw: "A100 / H100", note: "work partitioning" },
-      { v: "v3", year: "2024", hw: "H100 · SM90", note: "TMA · WGMMA · FP8" },
-      { v: "v4", year: "2025", hw: "B200 · SM100", note: "tcgen05 · TMEM" },
+      { v: "v1", year: "2022", hw: "A100 · SM80", note: "IO-aware tiling", color: C.dim },
+      { v: "v2", year: "2023", hw: "A100 / H100", note: "work partitioning", color: C.teal },
+      { v: "v3", year: "2024", hw: "H100 · SM90", note: "TMA · WGMMA · FP8", color: C.accent },
+      { v: "v4", year: "2025", hw: "B200 · SM100", note: "tcgen05 · TMEM", color: C.ok },
     ];
-    const colors = [C.dim, C.teal, C.accent, C.ok];
-    const w = 150;
+    const w = 152;
     const gap = 24;
     const x0 = 20;
-    const y = 34;
+    const y = 26;
+    const reduced = prefersReducedMotion();
+
     versions.forEach((item, i) => {
       const x = x0 + i * (w + gap);
+      panelCard(art, x, y, w, 94, "", item.color, { stroke: item.color, strokeOpacity: 0.65 });
       art.appendChild(
-        s("rect", {
-          x,
-          y,
-          width: w,
-          height: 84,
-          rx: 8,
-          fill: C.panel,
-          "fill-opacity": 0.6,
-          stroke: colors[i],
-          "stroke-opacity": 0.8,
-        }),
+        s("rect", { x: x + 10, y, width: w - 20, height: 2.5, rx: 1.25, fill: item.color, "fill-opacity": 0.85 }),
       );
-      txt(x + 12, y + 24, item.v, { size: 14, weight: 700, fill: colors[i], mono: true });
-      txt(x + 44, y + 23, item.year, { size: 8.5, fill: C.dim, mono: true });
-      txt(x + 12, y + 47, item.hw, { size: 8, fill: C.fg, mono: true });
-      txt(x + 12, y + 65, item.note, { size: 8, fill: C.dim });
+      addTxt(art, x + 14, y + 28, item.v, { size: 14, weight: 700, fill: item.color, mono: true });
+      addTxt(art, x + w - 14, y + 27, item.year, { size: 8.5, fill: C.dim, anchor: "end", mono: true });
+      addTxt(art, x + 14, y + 54, item.hw, { size: 8.8, fill: C.fg, mono: true });
+      addTxt(art, x + 14, y + 74, item.note, { size: 8.5, fill: C.dim });
+
       if (i < versions.length - 1) {
-        arrow(art, x + w + 3, y + 42, x + w + gap - 3, y + 42, C.dim, "arw-k");
+        const segPhase = kernelAmbient * 3;
+        const beadT = !reduced && segPhase >= i && segPhase < i + 1 ? segPhase - i : undefined;
+        quadPath(
+          art,
+          { x: x + w + 2, y: y + 47 },
+          { x: x + w + gap / 2, y: y + 47 },
+          { x: x + w + gap - 3, y: y + 47 },
+          {
+            stroke: C.dim,
+            width: 1.3,
+            opacity: 0.75,
+            markerEnd: mid("d"),
+            beadT,
+            beadColor: versions[i + 1].color,
+            beadR: 2.8,
+          },
+        );
       }
     });
-    txt(20, 142, "same math · one forward pass · the schedule moves between units", {
-      size: 8.5,
+    addTxt(art, 20, 146, "same math · one forward pass · each release moves the schedule onto newer memory and matrix units", {
+      size: 8.8,
       fill: C.dim,
     });
   }
 
+  /* ------------------------------- dispatch -------------------------------- */
+
+  const draws = [drawMemory, drawDefinition, drawNaive, drawFused, drawTiling, drawKernels];
+
+  function renderSection(i: number): void {
+    const { art, controls } = secEls[i];
+    currentSecIdx = i;
+    currentControls = controls;
+    controls.beginFrame();
+    while (art.firstChild) art.removeChild(art.firstChild);
+    draws[i](art);
+    controls.endFrame();
+    currentControls = null;
+  }
+
+  function render(): void {
+    for (let i = 0; i < secEls.length; i++) renderSection(i);
+  }
+
   render();
+  ensureLoop();
+
   return {
-    destroy(): void {
-      io?.disconnect();
+    reset(): void {
+      arch = "gpu";
+      archTween = 1;
+      memAmbient = 0;
+
       stopAttn();
+      activeQ = 0;
+      attnStep = 1;
+      attnPhase = 0;
+      osDone = [false, false, false, false];
+
       stopNaive();
+      naiveStep = 0;
+      naiveFromMs = 0;
+      naiveToMs = 0;
+      naiveTween = 1;
+
+      fusedAmbient = 0;
+
       stopTile();
+      tileQ = 0;
+      tileStep = 0;
+      tilePhase = 0;
+      tileDone = [false, false, false, false];
+
+      kernelAmbient = 0;
+
+      render();
+      ensureLoop();
+    },
+    destroy(): void {
+      dead = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      io?.disconnect();
+      io = null;
     },
   };
 };
